@@ -84,12 +84,14 @@ export function ConversationList() {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [awbQuery, setAwbQuery] = useState('');
+  const [source, setSource] = useState<'real' | 'demo'>('real');
 
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
     async function load() {
       try {
-        const res = await fetch('/api/conversations');
+        const res = await fetch(`/api/conversations?source=${source}`);
         if (!res.ok) {
           if (!cancelled) setConversations([]);
           return;
@@ -108,7 +110,7 @@ export function ConversationList() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [source]);
 
   const filtered = useMemo(() => {
     const query = awbQuery.trim().toLowerCase();
@@ -147,7 +149,33 @@ export function ConversationList() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex items-center border border-graphite rounded-md overflow-hidden bg-carbon">
+            <button
+              type="button"
+              onClick={() => setSource('real')}
+              className={`px-3 py-1.5 text-xs ${
+                source === 'real' ? 'bg-obsidian text-paper' : 'text-fog hover:text-mist'
+              }`}
+            >
+              Real Data
+            </button>
+            <button
+              type="button"
+              onClick={() => setSource('demo')}
+              className={`px-3 py-1.5 text-xs ${
+                source === 'demo' ? 'bg-obsidian text-paper' : 'text-fog hover:text-mist'
+              }`}
+            >
+              Demo Data
+            </button>
+          </div>
+          {source === 'demo' ? (
+            <Badge className="bg-iris-violet text-paper border border-iris-violet rounded-sm">
+              DEMO DATA
+            </Badge>
+          ) : null}
         <Select
           value={statusFilter}
           onValueChange={(val) => setStatusFilter(val ?? 'all')}
@@ -193,6 +221,7 @@ export function ConversationList() {
           onChange={(e) => setAwbQuery(e.target.value)}
           className="w-64 bg-carbon border-graphite text-mist placeholder:text-fog rounded-md"
         />
+        </div>
       </div>
 
       <Table>
