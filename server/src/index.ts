@@ -13,6 +13,17 @@ export function createApp(): Express {
   const app = express();
   app.use(express.json());
 
+  let dbInitPromise: Promise<boolean> | null = null;
+  app.use(async (_req, _res, next) => {
+    if (!dbInitPromise && process.env.NODE_ENV !== 'test') {
+      dbInitPromise = store.initPostgres();
+    }
+    if (dbInitPromise) {
+      await dbInitPromise.catch(() => {});
+    }
+    next();
+  });
+
   app.get('/health', (_req, res) => {
     res.json({
       ok: true,
@@ -48,6 +59,8 @@ export function createApp(): Express {
 }
 
 export const app = createApp();
+
+export default app;
 
 if (require.main === module) {
   void store.initPostgres();
