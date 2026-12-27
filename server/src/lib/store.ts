@@ -203,6 +203,68 @@ class Store {
        ON CONFLICT (id) DO NOTHING`,
       [JSON.stringify(this.policyConfig)],
     );
+
+    // Hydrate in-memory shipments and audit logs from Neon DB on startup
+    const dbShipments = await this.queryRows<{
+      awb: string;
+      ndr_id: string | null;
+      brand: string | null;
+      reason_code: string;
+      status: string;
+      payment_mode: string;
+      cod_amount: string | number | null;
+      city: string | null;
+      pincode: string | null;
+      address_line1: string | null;
+      landmark: string | null;
+      customer_masked_name: string;
+      preferred_language: string | null;
+      attempt_no: number | null;
+      updated_at: string;
+    }>('SELECT * FROM shipments ORDER BY updated_at DESC');
+
+    for (const row of dbShipments ?? []) {
+      this.shipments.set(row.awb, {
+        awb: row.awb,
+        ndrId: row.ndr_id ?? undefined,
+        brand: row.brand ?? undefined,
+        reasonCode: row.reason_code,
+        status: row.status,
+        paymentMode: row.payment_mode,
+        codAmount: row.cod_amount !== null ? Number(row.cod_amount) : undefined,
+        city: row.city ?? undefined,
+        pincode: row.pincode ?? undefined,
+        addressLine1: row.address_line1 ?? undefined,
+        landmark: row.landmark ?? undefined,
+        customerMaskedName: row.customer_masked_name || '[NAME]',
+        preferredLanguage: row.preferred_language ?? undefined,
+        attemptNo: row.attempt_no ?? undefined,
+        updatedAt: row.updated_at,
+      });
+    }
+
+    const dbAudit = await this.queryRows<{
+      id: string;
+      actor: string;
+      action: string;
+      target_awb: string | null;
+      detail: string;
+      created_at: string;
+    }>(`SELECT * FROM audit_logs WHERE id NOT LIKE 'demo-%' ORDER BY created_at DESC LIMIT 50`);
+
+    if (dbAudit && dbAudit.length > 0) {
+      this.auditLogs.length = 0;
+      for (const a of dbAudit) {
+        this.auditLogs.push({
+          id: a.id,
+          actor: a.actor,
+          action: a.action,
+          targetAwb: a.target_awb ?? undefined,
+          detail: a.detail,
+          timestamp: a.created_at,
+        });
+      }
+    }
   }
 
   async initPostgres(): Promise<boolean> {

@@ -211,7 +211,7 @@ opsRouter.post('/demo/reset', async (_req: Request, res: Response) => {
   res.json({ reset: true, ...result });
 });
 
-opsRouter.get('/conversations', (req: Request, res: Response) => {
+opsRouter.get('/conversations', async (req: Request, res: Response) => {
   if (String(req.query.source ?? 'real') === 'demo') {
     const demoList = getDemoRecords().map((d) => {
       const lastMsg = d.messages[d.messages.length - 1];
@@ -236,12 +236,64 @@ opsRouter.get('/conversations', (req: Request, res: Response) => {
     return;
   }
 
-  const list = Array.from(opsConversations.values()).map((c) => {
+  const byId = new Map<string, Record<string, unknown>>();
+
+  if (store.isPostgresConnected()) {
+    try {
+      const [dbConvos, dbMsgs] = await Promise.all([
+        store.queryRows<{
+          id: string;
+          awb: string;
+          reason: string | null;
+          language: string;
+          status: string;
+          state: string;
+          human_takeover: boolean;
+          created_at: string;
+          resolved_at: string | null;
+        }>('SELECT * FROM conversations ORDER BY created_at DESC'),
+        store.queryRows<{ conversation_id: string; role: string; text: string; created_at: string }>(
+          'SELECT conversation_id, role, text, created_at FROM messages ORDER BY created_at ASC',
+        ),
+      ]);
+
+      const msgsMap = new Map<string, Array<{ role: string; text: string; created_at: string }>>();
+      for (const m of dbMsgs ?? []) {
+        const arr = msgsMap.get(m.conversation_id) ?? [];
+        arr.push(m);
+        msgsMap.set(m.conversation_id, arr);
+      }
+
+      for (const c of dbConvos ?? []) {
+        const msgs = msgsMap.get(c.id) ?? [];
+        const lastMsg = msgs[msgs.length - 1];
+        byId.set(c.id, {
+          id: c.id,
+          awb: c.awb,
+          reason: c.reason ?? 'unreachable',
+          language: c.language ?? 'en',
+          status: c.status,
+          state: c.state,
+          humanTakeover: c.human_takeover,
+          assignedTo: null,
+          awaitingResponse: c.status === 'active' && lastMsg?.role === 'agent',
+          lastMessage: lastMsg?.text ?? '',
+          createdAt: c.created_at,
+          updatedAt: lastMsg?.created_at ?? c.created_at,
+          resolvedAt: c.resolved_at ?? null,
+        });
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+
+  for (const c of opsConversations.values()) {
     const msgs = [...c.agent.getMessages(), ...(c.operatorMessages ?? [])];
     const lastMsg = msgs[msgs.length - 1];
     const awaitingResponse =
       c.status === 'active' && lastMsg?.role === 'agent';
-    return {
+    byId.set(c.id, {
       id: c.id,
       awb: c.awb,
       reason: c.reason ?? store.getShipment(c.awb)?.reasonCode ?? 'unreachable',
@@ -255,12 +307,12 @@ opsRouter.get('/conversations', (req: Request, res: Response) => {
       createdAt: new Date(c.createdAt).toISOString(),
       updatedAt: lastMsg?.timestamp ?? new Date(c.createdAt).toISOString(),
       resolvedAt: c.resolvedAt ? new Date(c.resolvedAt).toISOString() : null,
-    };
-  });
-  res.json({ conversations: list });
+    });
+  }
+  res.json({ conversations: Array.from(byId.values()) });
 });
 
-opsRouter.get('/conversations/:id', (req: Request, res: Response) => {
+opsRouter.get('/conversations/:id', async (req: Request, res: Response) => {
   const reqId = String(req.params.id);
   if (reqId.startsWith('demo-conv-')) {
     const awb = reqId.slice('demo-conv-'.length);
@@ -296,6 +348,59 @@ opsRouter.get('/conversations/:id', (req: Request, res: Response) => {
   }
 
   const convo = opsConversations.get(reqId);
+  if (!convo && store.isPostgresConnected()) {
+    try {
+      const dbConv = await store.queryRows<{
+        id: string;
+        awb: string;
+        reason: string | null;
+        language: string;
+        status: string;
+        state: string;
+        human_takeover: boolean;
+      }>('SELECT * FROM conversations WHERE id = $1 LIMIT 1', [reqId]);
+      if (dbConv && dbConv.length > 0) {
+        const c = dbConv[0];
+        const [dbMsgs, dbTimeline] = await Promise.all([
+          store.queryRows<{ role: 'agent' | 'customer'; text: string; created_at: string }>(
+            'SELECT role, text, created_at FROM messages WHERE conversation_id = $1 ORDER BY created_at ASC',
+            [reqId],
+          ),
+          store.queryRows<{ type: string; detail: string; created_at: string }>(
+            'SELECT type, detail, created_at FROM timeline_events WHERE awb = $1 ORDER BY created_at ASC',
+            [c.awb],
+          ),
+        ]);
+        res.json({
+          id: c.id,
+          awb: c.awb,
+          reason: c.reason ?? 'unreachable',
+          language: c.language ?? 'en',
+          status: c.status,
+          state: c.state,
+          humanTakeover: c.human_takeover,
+          assignedTo: null,
+          internalNotes: [],
+          slots: {},
+          messages: (dbMsgs ?? []).map((m) => ({
+            role: m.role === 'customer' ? 'customer' : 'agent',
+            text: m.text,
+            timestamp: m.created_at,
+          })),
+          timeline: (dbTimeline ?? []).map((t) => ({
+            type: t.type,
+            detail: t.detail,
+            timestamp: t.created_at,
+          })),
+          decisionTrace: [],
+          shipment: store.getShipment(c.awb) ?? null,
+        });
+        return;
+      }
+    } catch {
+      // Fallback to 404
+    }
+  }
   if (!convo) {
     res.status(404).json({ error: 'Conversation not found' });
     return;
@@ -643,21 +748,83 @@ opsRouter.post('/webhooks/tms', (req: Request, res: Response) => {
 
 // --- Metrics & Analytics ---
 
-opsRouter.get('/metrics', (_req: Request, res: Response) => {
-  const all = Array.from(opsConversations.values());
+opsRouter.get('/metrics', async (_req: Request, res: Response) => {
+  const convMap = new Map<
+    string,
+    {
+      id: string;
+      awb: string;
+      reason: string;
+      status: string;
+      humanTakeover: boolean;
+      contacted: boolean;
+      isRto: boolean;
+      createdAtMs: number;
+      resolvedAtMs: number | null;
+    }
+  >();
+
+  if (store.isPostgresConnected()) {
+    try {
+      const [dbConvos, dbMsgs] = await Promise.all([
+        store.queryRows<{
+          id: string;
+          awb: string;
+          reason: string | null;
+          status: string;
+          human_takeover: boolean;
+          created_at: string;
+          resolved_at: string | null;
+        }>('SELECT * FROM conversations'),
+        store.queryRows<{ conversation_id: string }>('SELECT DISTINCT conversation_id FROM messages'),
+      ]);
+      const contactedSet = new Set((dbMsgs ?? []).map((m) => m.conversation_id));
+      for (const c of dbConvos ?? []) {
+        const ts = Date.parse(c.created_at);
+        const rts = c.resolved_at ? Date.parse(c.resolved_at) : NaN;
+        convMap.set(c.id, {
+          id: c.id,
+          awb: c.awb,
+          reason: c.reason ?? 'unreachable',
+          status: c.status,
+          humanTakeover: c.human_takeover,
+          contacted: contactedSet.has(c.id),
+          isRto: false,
+          createdAtMs: Number.isNaN(ts) ? Date.now() : ts,
+          resolvedAtMs: Number.isNaN(rts) ? null : rts,
+        });
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+
+  for (const c of opsConversations.values()) {
+    convMap.set(c.id, {
+      id: c.id,
+      awb: c.awb,
+      reason: c.reason ?? 'unreachable',
+      status: c.status,
+      humanTakeover: c.humanTakeover,
+      contacted: c.agent.getMessages().length > 0,
+      isRto: c.status === 'done' && c.agent.getSlots().rto_reason !== null,
+      createdAtMs: c.createdAt,
+      resolvedAtMs: c.resolvedAt ?? null,
+    });
+  }
+
+  const all = Array.from(convMap.values());
   const total = all.length;
-  const contacted = all.filter((c) => c.agent.getMessages().length > 0).length;
-  const resolvedList = all.filter(
-    (c) => c.status === 'done' || c.agent.getState() === 'DONE',
-  );
+  const contacted = all.filter((c) => c.contacted).length;
+  const resolvedList = all.filter((c) => c.status === 'done');
   const resolved = resolvedList.length;
   const rescued_pct = total > 0 ? Number(((resolved / total) * 100).toFixed(1)) : 0;
 
   let avg_resolution_time_min = 0;
   if (resolved > 0) {
     const totalMinutes = resolvedList.reduce((sum, c) => {
-      const end = c.resolvedAt ?? Date.now();
-      return sum + Math.max(0, end - c.createdAt) / 60_000;
+      const end = c.resolvedAtMs ?? Date.now();
+      return sum + Math.max(0, end - c.createdAtMs) / 60_000;
     }, 0);
     avg_resolution_time_min = Number((totalMinutes / resolved).toFixed(2));
   }
@@ -665,9 +832,7 @@ opsRouter.get('/metrics', (_req: Request, res: Response) => {
   const pending = all.filter((c) => c.status === 'active').length;
   const human_intervention = all.filter((c) => c.humanTakeover || c.status === 'human_takeover').length;
   const opted_out = all.filter((c) => c.status === 'opted_out').length;
-  const rto_confirmed = all.filter(
-    (c) => c.status === 'done' && c.agent.getSlots().rto_reason !== null,
-  ).length;
+  const rto_confirmed = all.filter((c) => c.isRto).length;
 
   const priority_queue = all
     .filter((c) => c.status !== 'done' && c.status !== 'opted_out')
@@ -675,10 +840,10 @@ opsRouter.get('/metrics', (_req: Request, res: Response) => {
     .map((c) => ({
       id: c.id,
       awb: c.awb,
-      reason: c.reason ?? 'unreachable',
+      reason: c.reason,
       status: c.humanTakeover ? 'escalated' : c.status,
       priority: c.humanTakeover ? 'high' : 'normal',
-      updatedAt: new Date(c.createdAt).toISOString(),
+      updatedAt: new Date(c.createdAtMs).toISOString(),
     }));
 
   const recent_activity = store.listAuditLogs(10);
