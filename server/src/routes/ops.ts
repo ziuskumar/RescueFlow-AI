@@ -836,17 +836,22 @@ opsRouter.get('/metrics', async (_req: Request, res: Response) => {
 
   const priority_queue = all
     .filter((c) => c.status !== 'done' && c.status !== 'opted_out')
-    .slice(0, 8)
+    .sort((a, b) => {
+      if (a.humanTakeover !== b.humanTakeover) return a.humanTakeover ? -1 : 1;
+      return b.createdAtMs - a.createdAtMs;
+    })
+    .slice(0, 50)
     .map((c) => ({
       id: c.id,
       awb: c.awb,
+      customer: '[NAME]',
       reason: c.reason,
       status: c.humanTakeover ? 'escalated' : c.status,
       priority: c.humanTakeover ? 'high' : 'normal',
       updatedAt: new Date(c.createdAtMs).toISOString(),
     }));
 
-  const recent_activity = store.listAuditLogs(10);
+  const recent_activity = store.listAuditLogs(15);
 
   res.json({
     total,
