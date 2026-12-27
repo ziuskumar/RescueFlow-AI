@@ -180,22 +180,35 @@ function detectLanguage(text: string): LlmLanguage {
 function extractNaturalTimeSlot(msg: string): string | null {
   const rangeMatch = msg.match(/\b(\d{2}:\d{2}-\d{2}:\d{2})\b/);
   if (rangeMatch) return rangeMatch[1];
-  if (/\b(morning|mrng|morn|subah|kaalai|am)\b/i.test(msg)) return 'morning';
-  if (/\b(afternoon|noon|dopahar|madhiyam)\b/i.test(msg)) return 'afternoon';
-  if (/\b(evening|evng|shaam|night|raat|maalai|pm)\b/i.test(msg)) return 'evening';
+  if (/\b(morning|mrng|morn|subah|kaalai|am)\b/i.test(msg) || msg.includes('காலை') || msg.includes('सुबह')) {
+    return 'morning';
+  }
+  if (/\b(afternoon|noon|dopahar|madhiyam)\b/i.test(msg) || msg.includes('மதியம்') || msg.includes('दोपहर')) {
+    return 'afternoon';
+  }
+  if (/\b(evening|evng|shaam|night|raat|maalai|pm)\b/i.test(msg) || msg.includes('மாலை') || msg.includes('शाम')) {
+    return 'evening';
+  }
   return null;
 }
 
-function extractNaturalDate(msg: string): string | null {
+function extractNaturalDate(msg: string, hasSlotOrDeliveryContext = false): string | null {
   const isoMatch = msg.match(/\b(\d{4}-\d{2}-\d{2})\b/);
   if (isoMatch) return isoMatch[1];
-  if (/\b(day\s*after|parso)\b/i.test(msg)) {
+  if (/\b(day\s*after|parso)\b/i.test(msg) || msg.includes('परसों')) {
     return getNextValidRecoveryDate(new Date(), 2);
   }
-  if (/\b(tomorrow|tommorow|tomorow|tomarrow|tmrw|tmw|kal|next\s*day)\b/i.test(msg)) {
+  if (
+    /\b(tomorrow|tommorow|tomorow|tomarrow|tmrw|tmw|kal|next\s*day)\b/i.test(msg) ||
+    msg.includes('நாளை') ||
+    msg.includes('कल')
+  ) {
     return getNextValidRecoveryDate(new Date(), 1);
   }
-  if (/\b(today|tday|aaj|tonight)\b/i.test(msg)) {
+  if (
+    hasSlotOrDeliveryContext &&
+    (/\b(today|tday|aaj|tonight)\b/i.test(msg) || msg.includes('இன்று') || msg.includes('आज'))
+  ) {
     return getNextValidRecoveryDate(new Date(), 0);
   }
   return null;
@@ -260,8 +273,10 @@ export const defaultLlmStub: LlmStubFn = (ctx) => {
     };
   }
 
-  const extractedDate = extractNaturalDate(msg);
   const extractedSlot = extractNaturalTimeSlot(msg);
+  const hasDeliveryContext =
+    extractedSlot !== null || /\b(deliver|delivery|reattempt|reschedule|slot|send|bhej)\b/i.test(msg);
+  const extractedDate = extractNaturalDate(msg, hasDeliveryContext);
   if (extractedDate || extractedSlot) {
     return {
       intent: 'provide_slot',
