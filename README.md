@@ -10,9 +10,11 @@
 
 **RescueFlow AI** is an AI-powered delivery recovery platform built for Indian logistics and D2C operations teams. It detects failed Cash-on-Delivery (COD) and prepaid delivery attempts (NDRs), engages customers in multilingual WhatsApp-style conversations, enforces strict backend recovery policies, and executes idempotent, verified write-backs to the Transport Management System (TMS).
 
+- **Live Deployment (Vercel):** https://rescue-flow-ai-zius.vercel.app
+  - **Operations Console (Interventions):** https://rescue-flow-ai-zius.vercel.app/app/interventions
+  - **Customer Recovery Chat:** https://rescue-flow-ai-zius.vercel.app/chat
 - **GitHub Repository:** https://github.com/ziuskumar/RescueFlow-AI
 - **Local Development:** Frontend at `http://localhost:5173` · Backend API at `http://localhost:3000`
-- **Deployment:** Single-service Express + static React build ready for Render (no public cloud URL live yet)
 
 > **Note on Visual Previews:** The application includes an interactive scenario demo on `/` (`LandingPage`), a live WhatsApp-style recovery chat at `/chat`, and a multi-screen Operations Console at `/app`. Static PNG screenshots are not checked in because local headless Chrome remote debugging was unavailable during packaging.
 
