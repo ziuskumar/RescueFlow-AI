@@ -204,24 +204,37 @@ class Store {
       [JSON.stringify(this.policyConfig)],
     );
 
-    // Hydrate in-memory shipments and audit logs from Neon DB on startup
-    const dbShipments = await this.queryRows<{
-      awb: string;
-      ndr_id: string | null;
-      brand: string | null;
-      reason_code: string;
-      status: string;
-      payment_mode: string;
-      cod_amount: string | number | null;
-      city: string | null;
-      pincode: string | null;
-      address_line1: string | null;
-      landmark: string | null;
-      customer_masked_name: string;
-      preferred_language: string | null;
-      attempt_no: number | null;
-      updated_at: string;
-    }>('SELECT * FROM shipments ORDER BY updated_at DESC');
+    await this.hydrateFromDb();
+  }
+
+  private async hydrateFromDb(): Promise<void> {
+    const [dbShipments, dbAudit] = await Promise.all([
+      this.queryRows<{
+        awb: string;
+        ndr_id: string | null;
+        brand: string | null;
+        reason_code: string;
+        status: string;
+        payment_mode: string;
+        cod_amount: string | number | null;
+        city: string | null;
+        pincode: string | null;
+        address_line1: string | null;
+        landmark: string | null;
+        customer_masked_name: string;
+        preferred_language: string | null;
+        attempt_no: number | null;
+        updated_at: string;
+      }>('SELECT * FROM shipments ORDER BY updated_at DESC'),
+      this.queryRows<{
+        id: string;
+        actor: string;
+        action: string;
+        target_awb: string | null;
+        detail: string;
+        created_at: string;
+      }>(`SELECT * FROM audit_logs WHERE id NOT LIKE 'demo-%' ORDER BY created_at DESC LIMIT 50`),
+    ]);
 
     for (const row of dbShipments ?? []) {
       this.shipments.set(row.awb, {
@@ -242,15 +255,6 @@ class Store {
         updatedAt: row.updated_at,
       });
     }
-
-    const dbAudit = await this.queryRows<{
-      id: string;
-      actor: string;
-      action: string;
-      target_awb: string | null;
-      detail: string;
-      created_at: string;
-    }>(`SELECT * FROM audit_logs WHERE id NOT LIKE 'demo-%' ORDER BY created_at DESC LIMIT 50`);
 
     if (dbAudit && dbAudit.length > 0) {
       this.auditLogs.length = 0;
@@ -295,6 +299,8 @@ class Store {
         if (ok) {
           if (!isServerless) {
             await this.ensureSchemaAndSeed();
+          } else {
+            await this.hydrateFromDb();
           }
           return true;
         }
