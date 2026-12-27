@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { PublicNav } from '@/components/PublicNav';
+import { PublicFooter } from '@/components/PublicFooter';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 
@@ -53,6 +54,7 @@ export function SolutionsPage() {
           </Link>
         </div>
       </main>
+      <PublicFooter />
     </div>
   );
 }

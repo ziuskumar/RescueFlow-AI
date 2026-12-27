@@ -14,6 +14,8 @@ export interface OpsConversation {
   agent: NdrAgent;
   status: 'active' | 'done' | 'opted_out' | 'no_reply' | 'human_takeover';
   humanTakeover: boolean;
+  assignedTo?: string | null;
+  internalNotes?: Array<{ text: string; author: string; timestamp: string }>;
   operatorMessages?: Array<{ role: 'agent' | 'customer'; text: string; timestamp: string }>;
   createdAt: number;
   resolvedAt?: number;
@@ -21,9 +23,21 @@ export interface OpsConversation {
 
 export const opsConversations = new Map<string, OpsConversation>();
 
+let lastSyncStatus: {
+  lastSyncAt: string | null;
+  lastSyncCount: number;
+  lastSyncError: string | null;
+} = {
+  lastSyncAt: null,
+  lastSyncCount: 0,
+  lastSyncError: null,
+};
+
 export function registerOpsConversation(convo: OpsConversation): void {
   opsConversations.set(convo.id, {
     ...convo,
+    assignedTo: convo.assignedTo ?? null,
+    internalNotes: convo.internalNotes ?? [],
     operatorMessages: convo.operatorMessages ?? [],
   });
 }
@@ -84,6 +98,8 @@ function createConversationFromNdr(ndr: NdrEvent): {
     agent,
     status: 'active',
     humanTakeover: false,
+    assignedTo: null,
+    internalNotes: [],
     operatorMessages: [],
     createdAt: Date.now(),
   };
@@ -108,6 +124,14 @@ function createConversationFromNdr(ndr: NdrEvent): {
     });
   }
   return { convo, initialReply: initial.reply };
+}
+
+function getRangeCutoffMs(range: string): number | null {
+  const now = Date.now();
+  if (range === '24h') return now - 24 * 60 * 60_000;
+  if (range === '7d') return now - 7 * 24 * 60 * 60_000;
+  if (range === '30d') return now - 30 * 24 * 60 * 60_000;
+  return null;
 }
 
 export const opsRouter = Router();
@@ -176,6 +200,8 @@ opsRouter.get('/conversations', (_req: Request, res: Response) => {
   const list = Array.from(opsConversations.values()).map((c) => {
     const msgs = [...c.agent.getMessages(), ...(c.operatorMessages ?? [])];
     const lastMsg = msgs[msgs.length - 1];
+    const awaitingResponse =
+      c.status === 'active' && lastMsg?.role === 'agent';
     return {
       id: c.id,
       awb: c.awb,
@@ -184,6 +210,8 @@ opsRouter.get('/conversations', (_req: Request, res: Response) => {
       status: c.status,
       state: c.agent.getState(),
       humanTakeover: c.humanTakeover,
+      assignedTo: c.assignedTo ?? null,
+      awaitingResponse,
       lastMessage: lastMsg?.text ?? '',
       createdAt: new Date(c.createdAt).toISOString(),
       updatedAt: lastMsg?.timestamp ?? new Date(c.createdAt).toISOString(),
@@ -212,6 +240,9 @@ opsRouter.get('/conversations/:id', (req: Request, res: Response) => {
     status: convo.status,
     state: convo.agent.getState(),
     humanTakeover: convo.humanTakeover,
+    assignedTo: convo.assignedTo ?? null,
+    internalNotes: convo.internalNotes ?? [],
+    slots: convo.agent.getSlots(),
     messages: allMessages,
     timeline: getTimeline(convo.awb),
     decisionTrace: convo.agent.getDecisionTrace() as DecisionTraceEntry[],
@@ -247,6 +278,13 @@ opsRouter.post('/conversations/:id/messages', async (req: Request, res: Response
     const entry = { role: 'agent' as const, text, timestamp: nowIso };
     convo.operatorMessages = convo.operatorMessages ?? [];
     convo.operatorMessages.push(entry);
+    store.persistMessage({
+      id: `msg-${Date.now()}-op`,
+      conversationId: convo.id,
+      role: 'operator',
+      text,
+      createdAt: nowIso,
+    });
     recordTimelineEvent(convo.awb, 'message_sent', `Operator: ${text}`);
     store.addAuditLog({
       actor: 'operator',
@@ -350,10 +388,97 @@ opsRouter.post('/conversations/:id/takeover', (req: Request, res: Response) => {
   });
 });
 
+opsRouter.post('/conversations/:id/assign', (req: Request, res: Response) => {
+  const convo = opsConversations.get(String(req.params.id));
+  if (!convo) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const assignee = typeof req.body?.operator === 'string' ? req.body.operator.trim() : null;
+  convo.assignedTo = assignee;
+  store.addAuditLog({
+    actor: 'operator',
+    action: 'assign_operator',
+    targetAwb: convo.awb,
+    detail: assignee ? `Assigned to ${assignee}` : 'Unassigned operator',
+  });
+  res.json({ id: convo.id, assignedTo: convo.assignedTo });
+});
+
+opsRouter.post('/conversations/:id/resolve', (req: Request, res: Response) => {
+  const convo = opsConversations.get(String(req.params.id));
+  if (!convo) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  convo.status = 'done';
+  convo.resolvedAt = Date.now();
+  const existing = store.getShipment(convo.awb);
+  if (existing) {
+    store.upsertShipment({ ...existing, status: 'resolved', updatedAt: new Date().toISOString() });
+  }
+  recordTimelineEvent(convo.awb, 'conversation_closed', 'Resolved by human operator');
+  store.addAuditLog({
+    actor: 'operator',
+    action: 'resolve_intervention',
+    targetAwb: convo.awb,
+    detail: `Marked conversation ${convo.id} resolved`,
+  });
+  res.json({ id: convo.id, status: convo.status });
+});
+
+opsRouter.post('/conversations/:id/note', (req: Request, res: Response) => {
+  const convo = opsConversations.get(String(req.params.id));
+  if (!convo) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return;
+  }
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  const author = typeof req.body?.author === 'string' ? req.body.author : 'operator';
+  if (!text) {
+    res.status(400).json({ error: 'Note text is required' });
+    return;
+  }
+  convo.internalNotes = convo.internalNotes ?? [];
+  const note = { text, author, timestamp: new Date().toISOString() };
+  convo.internalNotes.push(note);
+  res.status(201).json({ note, internalNotes: convo.internalNotes });
+});
+
 // --- Shipments ---
 
-opsRouter.get('/shipments', (_req: Request, res: Response) => {
-  res.json({ shipments: store.listShipments() });
+opsRouter.get('/shipments', (req: Request, res: Response) => {
+  const awbQuery = String(req.query.awb ?? '').trim().toLowerCase();
+  const statusFilter = String(req.query.status ?? 'all').toLowerCase();
+  const reasonFilter = String(req.query.reason ?? 'all').toLowerCase();
+  const paymentFilter = String(req.query.payment ?? 'all').toLowerCase();
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const perPage = Math.max(1, Math.min(100, Number(req.query.per_page ?? 20) || 20));
+
+  let items = store.listShipments();
+  if (awbQuery) {
+    items = items.filter((s) => s.awb.toLowerCase().includes(awbQuery));
+  }
+  if (statusFilter !== 'all') {
+    items = items.filter((s) => s.status.toLowerCase() === statusFilter);
+  }
+  if (reasonFilter !== 'all') {
+    items = items.filter((s) => s.reasonCode.toLowerCase().includes(reasonFilter));
+  }
+  if (paymentFilter !== 'all') {
+    items = items.filter((s) => s.paymentMode.toLowerCase() === paymentFilter);
+  }
+
+  const total = items.length;
+  const start = (page - 1) * perPage;
+  const paged = items.slice(start, start + perPage);
+
+  res.json({
+    shipments: paged,
+    total,
+    page,
+    per_page: perPage,
+  });
 });
 
 opsRouter.post('/shipments/sync', async (req: Request, res: Response) => {
@@ -362,9 +487,23 @@ opsRouter.post('/shipments/sync', async (req: Request, res: Response) => {
   try {
     const list = await tms.listNdrs('open', page, perPage);
     const synced = list.items.map((ndr) => upsertShipmentFromNdr(ndr));
+    lastSyncStatus = {
+      lastSyncAt: new Date().toISOString(),
+      lastSyncCount: synced.length,
+      lastSyncError: null,
+    };
+    store.addAuditLog({
+      actor: 'system',
+      action: 'tms_sync',
+      detail: `Synchronized ${synced.length} open NDRs from TMS`,
+    });
     res.json({ synced: synced.length, total: list.total ?? synced.length, shipments: synced });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to sync NDRs from TMS';
+    lastSyncStatus = {
+      ...lastSyncStatus,
+      lastSyncError: message,
+    };
     res.status(502).json({ error: message });
   }
 });
@@ -453,9 +592,27 @@ opsRouter.get('/metrics', (_req: Request, res: Response) => {
   const pending = all.filter((c) => c.status === 'active').length;
   const human_intervention = all.filter((c) => c.humanTakeover || c.status === 'human_takeover').length;
   const opted_out = all.filter((c) => c.status === 'opted_out').length;
+  const rto_confirmed = all.filter(
+    (c) => c.status === 'done' && c.agent.getSlots().rto_reason !== null,
+  ).length;
+
+  const priority_queue = all
+    .filter((c) => c.status !== 'done' && c.status !== 'opted_out')
+    .slice(0, 8)
+    .map((c) => ({
+      id: c.id,
+      awb: c.awb,
+      reason: c.reason ?? 'unreachable',
+      status: c.humanTakeover ? 'escalated' : c.status,
+      priority: c.humanTakeover ? 'high' : 'normal',
+      updatedAt: new Date(c.createdAt).toISOString(),
+    }));
+
+  const recent_activity = store.listAuditLogs(10);
 
   res.json({
     total,
+    total_shipments: store.listShipments().length,
     contacted,
     resolved,
     rescued_pct,
@@ -463,19 +620,38 @@ opsRouter.get('/metrics', (_req: Request, res: Response) => {
     pending,
     human_intervention,
     opted_out,
+    rto_confirmed,
+    priority_queue,
+    recent_activity,
     tms_configured: Boolean(process.env.TMS_API_KEY && process.env.TMS_BASE_URL),
+    tms_last_sync_at: lastSyncStatus.lastSyncAt,
+    tms_last_sync_count: lastSyncStatus.lastSyncCount,
+    tms_last_sync_error: lastSyncStatus.lastSyncError,
     db_connected: store.isPostgresConnected(),
   });
 });
 
-opsRouter.get('/analytics', (_req: Request, res: Response) => {
-  const all = Array.from(opsConversations.values());
+opsRouter.get('/analytics', (req: Request, res: Response) => {
+  const range = String(req.query.range ?? 'all');
+  const cutoff = getRangeCutoffMs(range);
+  const all = Array.from(opsConversations.values()).filter((c) =>
+    cutoff === null ? true : c.createdAt >= cutoff,
+  );
+
+  // Deduplicate by AWB for unique shipment recovery rate
+  const byAwb = new Map<string, OpsConversation>();
+  for (const c of all) {
+    byAwb.set(c.awb, c);
+  }
+  const uniqueConvos = Array.from(byAwb.values());
 
   const outcomeCounts: Record<string, number> = {
-    resolved: 0,
+    rescued: 0,
     active: 0,
+    awaiting_response: 0,
     escalated: 0,
     opted_out: 0,
+    rto_confirmed: 0,
   };
   const languageCounts: Record<string, number> = {
     en: 0,
@@ -483,22 +659,88 @@ opsRouter.get('/analytics', (_req: Request, res: Response) => {
     ta: 0,
     hinglish: 0,
   };
+  const reasonCounts: Record<string, number> = {};
 
-  for (const c of all) {
-    if (c.status === 'done') outcomeCounts.resolved += 1;
-    else if (c.humanTakeover || c.status === 'human_takeover') outcomeCounts.escalated += 1;
-    else if (c.status === 'opted_out') outcomeCounts.opted_out += 1;
-    else outcomeCounts.active += 1;
+  let respondedCount = 0;
+  let totalResolutionMin = 0;
+  let resolvedCount = 0;
+
+  for (const c of uniqueConvos) {
+    const msgs = c.agent.getMessages();
+    const hasCustomerReply = msgs.some((m) => m.role === 'customer');
+    if (hasCustomerReply) respondedCount += 1;
+
+    const isRto = c.status === 'done' && Boolean(c.agent.getSlots().rto_reason);
+    if (isRto) {
+      outcomeCounts.rto_confirmed += 1;
+    } else if (c.status === 'done') {
+      outcomeCounts.rescued += 1;
+      resolvedCount += 1;
+      totalResolutionMin += Math.max(0, (c.resolvedAt ?? Date.now()) - c.createdAt) / 60_000;
+    } else if (c.humanTakeover || c.status === 'human_takeover') {
+      outcomeCounts.escalated += 1;
+    } else if (c.status === 'opted_out') {
+      outcomeCounts.opted_out += 1;
+    } else if (!hasCustomerReply) {
+      outcomeCounts.awaiting_response += 1;
+    } else {
+      outcomeCounts.active += 1;
+    }
 
     const lang = c.agent.getLanguage();
     languageCounts[lang] = (languageCounts[lang] ?? 0) + 1;
+
+    const reason = c.reason ?? 'unreachable';
+    reasonCounts[reason] = (reasonCounts[reason] ?? 0) + 1;
+  }
+
+  const totalUnique = uniqueConvos.length;
+  const recoveryRate =
+    totalUnique > 0 ? Number(((outcomeCounts.rescued / totalUnique) * 100).toFixed(1)) : 0;
+  const responseRate =
+    totalUnique > 0 ? Number(((respondedCount / totalUnique) * 100).toFixed(1)) : 0;
+  const interventionRate =
+    totalUnique > 0 ? Number(((outcomeCounts.escalated / totalUnique) * 100).toFixed(1)) : 0;
+  const avgRecoveryTimeMin =
+    resolvedCount > 0 ? Number((totalResolutionMin / resolvedCount).toFixed(2)) : 0;
+
+  // Group time-series by IST calendar day
+  const dayBuckets = new Map<string, { date: string; received: number; rescued: number; unsuccessful: number }>();
+  for (const c of uniqueConvos) {
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+      new Date(c.createdAt),
+    );
+    const bucket = dayBuckets.get(day) ?? { date: day, received: 0, rescued: 0, unsuccessful: 0 };
+    bucket.received += 1;
+    if (c.status === 'done' && !c.agent.getSlots().rto_reason) bucket.rescued += 1;
+    else if (c.status === 'opted_out' || c.status === 'no_reply') bucket.unsuccessful += 1;
+    dayBuckets.set(day, bucket);
   }
 
   res.json({
-    total: all.length,
+    range,
+    total: totalUnique,
+    kpis: {
+      totalNdrs: totalUnique,
+      rescued: outcomeCounts.rescued,
+      recoveryRate,
+      active: outcomeCounts.active,
+      awaitingResponse: outcomeCounts.awaiting_response,
+      escalated: outcomeCounts.escalated,
+      rtoConfirmed: outcomeCounts.rto_confirmed,
+      avgRecoveryTimeMin,
+      responseRate,
+      interventionRate,
+    },
+    timeSeries: Array.from(dayBuckets.values()).sort((a, b) => a.date.localeCompare(b.date)),
     outcomes: Object.entries(outcomeCounts).map(([name, value]) => ({ name, value })),
+    reasons: Object.entries(reasonCounts).map(([name, value]) => ({
+      name,
+      value,
+      pct: totalUnique > 0 ? Number(((value / totalUnique) * 100).toFixed(1)) : 0,
+    })),
     languages: Object.entries(languageCounts).map(([name, value]) => ({ name, value })),
-    auditLogs: store.listAuditLogs(20),
+    auditLogs: store.listAuditLogs(25),
   });
 });
 
@@ -512,6 +754,9 @@ opsRouter.get('/settings', requireAuth, (_req: AuthenticatedRequest, res: Respon
       baseUrl: process.env.TMS_BASE_URL ?? '',
       configured: Boolean(process.env.TMS_API_KEY),
       rateLimitPerMinute: 28,
+      lastSyncAt: lastSyncStatus.lastSyncAt,
+      lastSyncCount: lastSyncStatus.lastSyncCount,
+      lastSyncError: lastSyncStatus.lastSyncError,
     },
     gemini: {
       model: process.env.GEMINI_MODEL || 'gemini-2.0-flash',

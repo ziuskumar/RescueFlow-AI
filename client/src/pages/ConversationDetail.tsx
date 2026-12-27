@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, CheckCircle2, ShieldCheck, UserCheck } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { useToast } from '@/components/ui/toast';
 
 export type DetailStatus = 'active' | 'resolved' | 'escalated' | 'opted_out';
 
@@ -31,8 +32,29 @@ export interface TimelineEntry {
 export interface ConversationDetailData {
   id?: string;
   awb: string;
+  reason?: string;
+  language?: string;
   status: string;
+  state?: string;
   humanTakeover?: boolean;
+  assignedTo?: string | null;
+  internalNotes?: Array<{ text: string; author: string; timestamp: string }>;
+  slots?: {
+    new_date: string | null;
+    new_time: string | null;
+    address: string | null;
+    pincode: string | null;
+    landmark: string | null;
+    payment_method: string | null;
+    rto_reason?: string | null;
+  };
+  shipment?: {
+    paymentMode?: string;
+    city?: string;
+    pincode?: string;
+    addressLine1?: string;
+    status?: string;
+  } | null;
   messages: ChatMessage[];
   timeline: TimelineEntry[];
   decisionTrace?: Array<{
@@ -43,6 +65,18 @@ export interface ConversationDetailData {
     stateAfter: string;
     policyChecks: string[];
   }>;
+}
+
+interface InboxItem {
+  id: string;
+  awb: string;
+  reason: string;
+  language: string;
+  status: string;
+  humanTakeover: boolean;
+  awaitingResponse?: boolean;
+  lastMessage: string;
+  updatedAt: string;
 }
 
 function normalizeStatus(rawStatus: string, humanTakeover?: boolean): DetailStatus {
@@ -85,12 +119,17 @@ export function ConversationDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const location = useLocation();
-  const listPath = location.pathname.startsWith('/app')
-    ? '/app/conversations'
-    : '/conversations';
+  const { toast } = useToast();
+  const isOpsApp = location.pathname.startsWith('/app');
+  const listPath = isOpsApp ? '/app/conversations' : '/conversations';
+
   const [data, setData] = useState<ConversationDetailData | null>(null);
+  const [inbox, setInbox] = useState<InboxItem[]>([]);
+  const [inboxQuery, setInboxQuery] = useState('');
+  const [inboxStatus, setInboxStatus] = useState('all');
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState('');
+  const [noteDraft, setNoteDraft] = useState('');
   const [sending, setSending] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -106,6 +145,14 @@ export function ConversationDetail() {
         }
         const json = (await res.json()) as ConversationDetailData;
         if (!cancelled) setData(json);
+
+        if (isOpsApp) {
+          const listRes = await fetch('/api/conversations');
+          if (listRes.ok) {
+            const listJson = (await listRes.json()) as { conversations?: InboxItem[] };
+            if (!cancelled) setInbox(listJson.conversations ?? []);
+          }
+        }
       } catch {
         if (!cancelled) setData(null);
       } finally {
@@ -116,11 +163,22 @@ export function ConversationDetail() {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, isOpsApp]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView?.({ behavior: 'auto' });
   }, [data?.messages.length]);
+
+  const filteredInbox = useMemo(() => {
+    const q = inboxQuery.trim().toLowerCase();
+    return inbox.filter((item) => {
+      const st = normalizeStatus(item.status, item.humanTakeover);
+      if (inboxStatus === 'awaiting' && !item.awaitingResponse) return false;
+      if (inboxStatus !== 'all' && inboxStatus !== 'awaiting' && st !== inboxStatus) return false;
+      if (q && !item.awb.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [inbox, inboxQuery, inboxStatus]);
 
   async function handleTakeover() {
     if (!id || !data) return;
@@ -132,9 +190,29 @@ export function ConversationDetail() {
         setData((prev) =>
           prev ? { ...prev, status: 'escalated', humanTakeover: true } : prev,
         );
+        toast({ title: 'Takeover Activated', description: 'AI agent paused for human handling.', variant: 'info' });
       }
     } catch {
-      // Ignore network errors
+      toast({ title: 'Takeover failed', variant: 'error' });
+    }
+  }
+
+  async function handleAddNote(e: React.FormEvent) {
+    e.preventDefault();
+    const text = noteDraft.trim();
+    if (!text || !id) return;
+    const res = await fetch(`/api/conversations/${encodeURIComponent(id)}/note`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as {
+        internalNotes: Array<{ text: string; author: string; timestamp: string }>;
+      };
+      setNoteDraft('');
+      setData((prev) => (prev ? { ...prev, internalNotes: json.internalNotes } : prev));
+      toast({ title: 'Internal note saved', variant: 'success' });
     }
   }
 
@@ -151,7 +229,10 @@ export function ConversationDetail() {
       prev
         ? {
             ...prev,
-            messages: [...prev.messages, { role: 'customer', text, timestamp: nowIso }],
+            messages: [
+              ...prev.messages,
+              { role: prev.humanTakeover ? 'agent' : 'customer', text, timestamp: nowIso },
+            ],
           }
         : prev,
     );
@@ -174,7 +255,7 @@ export function ConversationDetail() {
           text: m.text,
           timestamp: m.timestamp ?? new Date().toISOString(),
         }));
-        if (replies.length > 0) {
+        if (!data?.humanTakeover && replies.length > 0) {
           setData((prev) =>
             prev ? { ...prev, messages: [...prev.messages, ...replies] } : prev,
           );
@@ -195,12 +276,78 @@ export function ConversationDetail() {
 
   const status = normalizeStatus(data.status, data.humanTakeover);
   const takeoverDisabled = status === 'resolved' || status === 'opted_out';
+  const latestTrace = data.decisionTrace?.[data.decisionTrace.length - 1];
+  const hasTmsVerified = data.timeline.some((t) => t.type === 'tms_verified');
+  const hasTmsWrite = data.timeline.some((t) => t.type === 'tms_write');
 
   return (
-    <div className="grid grid-cols-10 border border-graphite rounded-md overflow-hidden bg-void">
-      {/* Left Column (70%): Chat */}
-      <div className="col-span-7 flex flex-col justify-between bg-void">
-        {/* Header row */}
+    <div
+      className={`grid grid-cols-1 ${
+        isOpsApp ? 'lg:grid-cols-12' : 'lg:grid-cols-10'
+      } border border-graphite rounded-lg overflow-hidden bg-void`}
+    >
+      {/* LEFT PANEL (Ops App 3-panel Inbox) */}
+      {isOpsApp ? (
+        <aside className="lg:col-span-3 border-b lg:border-b-0 lg:border-r border-graphite bg-carbon flex flex-col max-h-[calc(100vh-140px)]">
+          <div className="p-3 border-b border-graphite flex flex-col gap-2">
+            <Input
+              placeholder="Search AWB..."
+              value={inboxQuery}
+              onChange={(e) => setInboxQuery(e.target.value)}
+              className="h-8 bg-void border-graphite text-xs text-mist rounded-md"
+            />
+            <div className="flex flex-wrap gap-1">
+              {(['all', 'active', 'awaiting', 'escalated', 'resolved'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setInboxStatus(f)}
+                  className={`px-2 py-0.5 text-[11px] rounded-sm border ${
+                    inboxStatus === f
+                      ? 'border-acid-lime text-paper bg-obsidian'
+                      : 'border-graphite text-fog hover:text-mist'
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto divide-y divide-graphite">
+            {filteredInbox.map((item) => {
+              const st = normalizeStatus(item.status, item.humanTakeover);
+              const isSelected = item.id === id;
+              return (
+                <Link
+                  key={item.id}
+                  to={`/app/conversations/${item.id}`}
+                  className={`block p-3 hover:bg-obsidian ${isSelected ? 'bg-obsidian border-l-2 border-acid-lime' : ''}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs text-paper">{item.awb}</span>
+                    <Badge variant="outline" className={`${STATUS_BADGE_CLASSES[st]} text-[10px]`}>
+                      {st}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-fog line-clamp-1 mt-1">{item.lastMessage || item.reason}</p>
+                  <div className="flex items-center justify-between mt-1 text-[10px] text-ash">
+                    <span>{item.language}</span>
+                    <span>{formatTime(item.updatedAt)}</span>
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
+        </aside>
+      ) : null}
+
+      {/* CENTER PANEL: Conversation */}
+      <div
+        className={`${
+          isOpsApp ? 'lg:col-span-5' : 'lg:col-span-7'
+        } flex flex-col justify-between bg-void`}
+      >
         <div className="px-4 py-3 border-b border-graphite flex items-center justify-between">
           <div className="flex items-center gap-3">
             <Button
@@ -216,6 +363,11 @@ export function ConversationDetail() {
             <Badge variant="outline" className={STATUS_BADGE_CLASSES[status]}>
               {status}
             </Badge>
+            {data.language ? (
+              <Badge variant="secondary" className="bg-obsidian text-fog border border-graphite rounded-sm">
+                {data.language}
+              </Badge>
+            ) : null}
           </div>
           <Button
             variant="ghost"
@@ -228,7 +380,6 @@ export function ConversationDetail() {
           </Button>
         </div>
 
-        {/* Message list */}
         <div className="flex-1 overflow-y-auto max-h-[calc(100vh-200px)] p-6 flex flex-col gap-3">
           {data.messages.map((msg, idx) => {
             const isAgent = msg.role === 'agent';
@@ -238,8 +389,8 @@ export function ConversationDetail() {
                 data-role={msg.role}
                 className={
                   isAgent
-                    ? 'self-start flex flex-col items-start max-w-[70%]'
-                    : 'self-end flex flex-col items-end max-w-[70%]'
+                    ? 'self-start flex flex-col items-start max-w-[75%]'
+                    : 'self-end flex flex-col items-end max-w-[75%]'
                 }
               >
                 <div
@@ -258,7 +409,6 @@ export function ConversationDetail() {
           <div ref={bottomRef} />
         </div>
 
-        {/* Input area */}
         <form
           onSubmit={handleSend}
           className="p-4 border-t border-graphite flex items-center gap-3 bg-void"
@@ -280,11 +430,84 @@ export function ConversationDetail() {
         </form>
       </div>
 
-      {/* Right Column (30%): Timeline & AI Decision Trace */}
-      <aside className="col-span-3 border-l border-graphite bg-carbon p-4 flex flex-col gap-6">
-        <div className="flex flex-col gap-4">
+      {/* RIGHT PANEL: AI Decision Transparency + Timeline */}
+      <aside
+        className={`${
+          isOpsApp ? 'lg:col-span-4' : 'lg:col-span-3'
+        } border-t lg:border-t-0 lg:border-l border-graphite bg-carbon p-4 flex flex-col gap-5 max-h-[calc(100vh-140px)] overflow-y-auto`}
+      >
+        {/* AI Understanding & Validation (when ops console) */}
+        {isOpsApp ? (
+          <div className="flex flex-col gap-3 border-b border-graphite pb-4 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-fog uppercase tracking-wide flex items-center gap-1.5">
+                <ShieldCheck className="size-3.5 text-pulse-green" />
+                AI Decision Transparency
+              </span>
+              <span className="font-mono text-mist">{data.state ?? 'COLLECTING'}</span>
+            </div>
+
+            <div className="bg-void border border-graphite rounded-md p-3 flex flex-col gap-2">
+              <div className="flex justify-between">
+                <span className="text-fog">Customer</span>
+                <span className="text-mist">[NAME] · {data.shipment?.paymentMode ?? 'COD'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-fog">NDR Reason</span>
+                <span className="text-mist">{data.reason ?? 'unreachable'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-fog">Detected Intent</span>
+                <span className="font-mono text-paper">{latestTrace?.intent ?? 'pending'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-fog">Detected Language</span>
+                <span className="text-mist">{latestTrace?.language ?? data.language ?? 'en'}</span>
+              </div>
+              {data.slots?.new_date ? (
+                <div className="flex justify-between">
+                  <span className="text-fog">Proposed Slot</span>
+                  <span className="font-mono text-pulse-green">
+                    {data.slots.new_date} · {data.slots.new_time}
+                  </span>
+                </div>
+              ) : null}
+              <div className="flex justify-between">
+                <span className="text-fog">TMS Write-back</span>
+                <span className="inline-flex items-center gap-1 text-mist">
+                  {hasTmsVerified ? (
+                    <>
+                      <CheckCircle2 className="size-3 text-pulse-green" /> Verified
+                    </>
+                  ) : hasTmsWrite ? (
+                    'In Progress'
+                  ) : (
+                    'Awaiting Confirmation'
+                  )}
+                </span>
+              </div>
+            </div>
+
+            {latestTrace ? (
+              <div className="flex flex-wrap gap-1">
+                {latestTrace.policyChecks.map((chk) => (
+                  <Badge
+                    key={chk}
+                    variant="outline"
+                    className="border-graphite text-fog text-[10px] rounded-sm"
+                  >
+                    {chk}
+                  </Badge>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Timeline */}
+        <div className="flex flex-col gap-3">
           <h2 className="text-fog text-xs uppercase tracking-wide">Timeline</h2>
-          <div className="relative pl-4 border-l border-graphite flex flex-col gap-4">
+          <div className="relative pl-4 border-l border-graphite flex flex-col gap-3">
             {data.timeline.map((event, idx) => {
               const dotClass = TIMELINE_DOT_CLASSES[event.type] ?? 'bg-fog';
               return (
@@ -305,23 +528,29 @@ export function ConversationDetail() {
           </div>
         </div>
 
-        {data.decisionTrace && data.decisionTrace.length > 0 ? (
-          <div className="flex flex-col gap-3 border-t border-graphite pt-4">
-            <h3 className="text-fog text-xs uppercase tracking-wide">AI Decision Trace</h3>
-            <div className="flex flex-col gap-2">
-              {data.decisionTrace.map((trace, idx) => (
-                <div key={idx} className="bg-void border border-graphite rounded-sm p-2 text-xs flex flex-col gap-1">
-                  <div className="flex justify-between">
-                    <span className="font-mono text-paper">{trace.intent}</span>
-                    <span className="text-fog">{trace.language}</span>
-                  </div>
-                  <span className="text-ash">
-                    {trace.stateBefore} → {trace.stateAfter}
-                  </span>
-                  <span className="text-fog">{trace.policyChecks.join(', ')}</span>
-                </div>
-              ))}
-            </div>
+        {/* Internal Notes (Ops App) */}
+        {isOpsApp ? (
+          <div className="flex flex-col gap-2 border-t border-graphite pt-4">
+            <span className="text-fog text-xs uppercase tracking-wide flex items-center gap-1.5">
+              <UserCheck className="size-3.5" />
+              Operator Notes
+            </span>
+            {(data.internalNotes ?? []).map((n, i) => (
+              <div key={i} className="bg-void border border-graphite rounded-sm p-2 text-xs text-mist">
+                {n.text}
+              </div>
+            ))}
+            <form onSubmit={handleAddNote} className="flex gap-2">
+              <Input
+                placeholder="Add internal note..."
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                className="h-8 bg-void border-graphite text-xs text-mist rounded-md"
+              />
+              <Button type="submit" variant="outline" size="sm" className="border-graphite text-mist">
+                Save
+              </Button>
+            </form>
           </div>
         ) : null}
       </aside>

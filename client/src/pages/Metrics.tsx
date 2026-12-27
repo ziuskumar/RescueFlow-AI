@@ -12,11 +12,11 @@ export interface MetricsData {
 interface MetricCardDef {
   label: string;
   value: string;
-  delta: string;
+  subtitle: string;
   emphasize?: boolean;
 }
 
-export function Metrics() {
+export function Metrics({ refreshKey = 0 }: { refreshKey?: number }) {
   const [metrics, setMetrics] = useState<MetricsData | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -38,40 +38,40 @@ export function Metrics() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshKey]);
 
   const contacted = metrics?.contacted ?? 0;
   const resolved = metrics?.resolved ?? 0;
   const rescuedPct = metrics?.rescued_pct ?? 0;
   const avgTimeMin = metrics?.avg_resolution_time_min ?? 0;
-  const isLowRescueRate = !loading && metrics !== null && rescuedPct < 50;
+  const isLowRescueRate = !loading && metrics !== null && metrics.total > 0 && rescuedPct < 50;
 
   const cards: MetricCardDef[] = [
     {
       label: 'Total Contacted',
       value: loading ? '—' : String(contacted),
-      delta: '↑ 12% vs last week',
+      subtitle: 'Outreach initiated via WhatsApp',
     },
     {
       label: 'Resolved',
       value: loading ? '—' : String(resolved),
-      delta: '↑ 8% vs last week',
+      subtitle: 'Confirmed TMS write-backs',
     },
     {
       label: 'Rescue Rate',
       value: loading ? '—' : `${rescuedPct}%`,
-      delta: isLowRescueRate ? 'Below 50% target' : '↑ 4% vs last week',
+      subtitle: isLowRescueRate ? 'Below 50% target' : 'Rescued / Total NDRs',
       emphasize: isLowRescueRate,
     },
     {
       label: 'Avg Time to Resolve',
       value: loading ? '—' : `${avgTimeMin} min`,
-      delta: '↓ 0.6 min vs last week',
+      subtitle: 'Mean resolution duration',
     },
   ];
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       <h2 className="text-mist text-lg font-medium">Metrics</h2>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -106,12 +106,10 @@ export function Metrics() {
               </span>
               <span
                 className={
-                  card.emphasize
-                    ? 'text-sienna-brown text-xs'
-                    : 'text-slate-gray text-xs'
+                  card.emphasize ? 'text-sienna-brown text-xs' : 'text-slate-gray text-xs'
                 }
               >
-                {card.delta}
+                {card.subtitle}
               </span>
             </CardContent>
           </Card>
