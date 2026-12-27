@@ -180,19 +180,22 @@ function detectLanguage(text: string): LlmLanguage {
 function extractNaturalTimeSlot(msg: string): string | null {
   const rangeMatch = msg.match(/\b(\d{2}:\d{2}-\d{2}:\d{2})\b/);
   if (rangeMatch) return rangeMatch[1];
-  if (/\b(morning|subah|am)\b/i.test(msg)) return 'morning';
-  if (/\b(afternoon|dopahar)\b/i.test(msg)) return 'afternoon';
-  if (/\b(evening|shaam|pm)\b/i.test(msg)) return 'evening';
+  if (/\b(morning|mrng|morn|subah|kaalai|am)\b/i.test(msg)) return 'morning';
+  if (/\b(afternoon|noon|dopahar|madhiyam)\b/i.test(msg)) return 'afternoon';
+  if (/\b(evening|evng|shaam|night|raat|maalai|pm)\b/i.test(msg)) return 'evening';
   return null;
 }
 
 function extractNaturalDate(msg: string): string | null {
   const isoMatch = msg.match(/\b(\d{4}-\d{2}-\d{2})\b/);
   if (isoMatch) return isoMatch[1];
-  if (/\b(tomorrow|kal)\b/i.test(msg)) {
+  if (/\b(day\s*after|parso)\b/i.test(msg)) {
+    return getNextValidRecoveryDate(new Date(), 2);
+  }
+  if (/\b(tomorrow|tommorow|tomorow|tomarrow|tmrw|tmw|kal|next\s*day)\b/i.test(msg)) {
     return getNextValidRecoveryDate(new Date(), 1);
   }
-  if (/\b(today|aaj)\b/i.test(msg)) {
+  if (/\b(today|tday|aaj|tonight)\b/i.test(msg)) {
     return getNextValidRecoveryDate(new Date(), 0);
   }
   return null;
@@ -278,6 +281,15 @@ export const defaultLlmStub: LlmStubFn = (ctx) => {
       slots: emptySlots(),
       language: lang,
       reply: 'Hello! How can I help reschedule or update your delivery today?',
+    };
+  }
+
+  if (/\b(reschedule|redeliver|reattempt|deliver)\b/i.test(msg)) {
+    return {
+      intent: 'provide_slot',
+      slots: emptySlots(),
+      language: lang,
+      reply: 'Sure! What delivery date (e.g. tomorrow) and time slot (morning, afternoon, or evening) would you prefer?',
     };
   }
 
