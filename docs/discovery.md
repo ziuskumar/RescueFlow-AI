@@ -1,33 +1,28 @@
-# RescueDesk — Product Discovery
+# RescueFlow AI — Product Discovery
 
-## Users
-- **Delivery Ops Team (5–10 people):** Operations specialists monitoring Non-Delivery Reports (NDRs), handling escalations, and taking over edge-case customer conversations.
-- **D2C Brand Managers:** Stakeholders tracking COD rescue rates, RTO reduction, and average resolution time across shipments.
+## Problem Understanding
+Indian D2C brands and 3PL delivery teams face high Return-to-Origin (RTO) rates on Cash-on-Delivery (COD) shipments when delivery attempts fail due to:
+- Customers being unreachable or unavailable at the doorstep.
+- Incomplete or inaccurate delivery addresses and missing landmarks.
+- Last-minute customer refusals or confusion over order details.
 
-## Today's Process
-- Ops agents manually call unreachable COD customers one by one after a failed delivery attempt.
-- Low answer rates and manual follow-ups result in a **~18% Return-to-Origin (RTO)** rate, high reverse-logistics costs, and slow resolution times.
+Manual phone follow-ups by small ops teams (5–10 operators) do not scale, leading to delayed re-attempts and avoidable reverse logistics costs.
 
-## Success Metrics
-- **RTO Rate Reduction:** Target **18% → 12%**.
-- **Re-attempt Success Rate:** Percentage of contacted NDRs converted into confirmed re-attempts, address corrections, or prepaid switches.
-- **Time to Resolve:** Average minutes from NDR receipt to confirmed TMS write-back.
+## Proposed Solution
+**RescueFlow AI** automates first-mile NDR resolution through a WhatsApp-style multilingual chat experience backed by strict backend policy enforcement and idempotent TMS write-backs:
+1. Detect failed deliveries (TMS polling / webhooks / sandbox NDR creation).
+2. Engage customers in **English, Hindi, Hinglish, or Tamil**.
+3. Collect structured recovery slots (re-attempt date/slot, corrected address + pincode + landmark, prepaid switch, or confirmed RTO).
+4. Validate every action in backend code (IST date range, Sunday blocking, pincode serviceability, PII masking, `STOP` opt-out, no `refund`/`discount` promises).
+5. Obtain explicit customer confirmation before writing back to the TMS with read-after-write reconciliation.
+6. Provide an operations console for live monitoring, analytics, and 1-click human takeover.
 
-## Scope
-- **WhatsApp-Style Chat Agent:** Automated multi-turn NDR resolution (`provide_slot`, `correct_address`, `switch_prepaid`, `stop`) with multilingual support (`en`, `hi`, `ta`, `hinglish`).
-- **TMS Integration:** Rate-limited (28 req/min), idempotent client with retries, `Retry-After` handling, and verify-after-failure GET checks.
-- **Ops Console:** Dark-mode React console with conversation list, chat + timeline detail view, human takeover, and Steep-styled metrics cards.
-- **Eval Endpoints:** `EVAL_ENABLED`-gated `/api/eval/*` endpoints for automated multi-turn evaluation.
+## Operational Workflow
+- **Automated Path:** `NDR Detected → AI Outreach → Slot/Address Collected → Policy Validated → Customer Confirmed → TMS Write-Back → Verified`.
+- **Escalation Path:** Abusive messages or operator takeover immediately pause the AI agent and route the thread to the **Human Interventions** queue.
 
-## Non-Scope (Future)
-- Outbound voice calls / IVR integration.
-- Per-brand configuration and multi-tenant RBAC.
-- External pincode serviceability API management beyond TMS `checkPincode`.
-
-## Risks & Mitigations
-| Risk | Mitigation |
-|---|---|
-| **TMS Rate Limits (30 rpm)** | Token bucket limiter capped at 28 req/min + `429` `Retry-After` backoff. |
-| **Multilingual Accuracy (Tamil / Hindi / Hinglish)** | Strict Zod schema validation on LLM output with single re-prompt and safe fallback. |
-| **PII Exposure** | Mask 10-digit phone numbers (`[PHONE]`) and customer names (`[NAME]`) before LLM calls or logs. |
-| **Customer Abuse / Opt-out** | Immediate `STOP` → `OPTED_OUT` transition, one polite goodbye, and automated opt-out write-back. |
+## Key Assumptions & Product Decisions
+- **Chat Transport:** Uses a WhatsApp-style web chat UI (`/chat`) rather than a live Meta WhatsApp Business API webhook, keeping evaluation self-contained.
+- **Database Resilience:** Uses PostgreSQL (Neon) with an automatic HTTPS `/sql` fallback on port `443` when outbound TCP `5432` is blocked by local firewalls.
+- **Demo Isolation:** Demo datasets are tagged and queried separately (`source=demo` vs `source=real`) so evaluation and production metrics are never contaminated.
+- **Future Scope:** Outbound voice calls, live WhatsApp Business API transport, and multi-tenant per-brand policy overrides.
