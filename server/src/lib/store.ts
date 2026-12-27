@@ -271,17 +271,21 @@ class Store {
     const url = process.env.DATABASE_URL;
     if (!url || !url.startsWith('postgres')) return false;
 
-    try {
-      this.pool = new Pool({ connectionString: url, connectionTimeoutMillis: 4000 } as {
-        connectionString?: string;
-      });
-      await this.ensureSchemaAndSeed();
-      return true;
-    } catch {
-      this.pool = null;
+    const isServerless = Boolean(process.env.VERCEL);
+
+    if (!isServerless) {
+      try {
+        this.pool = new Pool({ connectionString: url, connectionTimeoutMillis: 4000 } as {
+          connectionString?: string;
+        });
+        await this.ensureSchemaAndSeed();
+        return true;
+      } catch {
+        this.pool = null;
+      }
     }
 
-    // Fallback for networks blocking outbound TCP 5432: use Neon's HTTPS /sql endpoint on port 443
+    // Fast HTTPS /sql path (required on Vercel serverless & networks blocking TCP 5432)
     try {
       const parsed = new URL(url);
       if (parsed.hostname.includes('neon.tech')) {
@@ -289,7 +293,9 @@ class Store {
         this.neonConnString = url;
         const ok = await this.runQuery('SELECT 1');
         if (ok) {
-          await this.ensureSchemaAndSeed();
+          if (!isServerless) {
+            await this.ensureSchemaAndSeed();
+          }
           return true;
         }
       }
