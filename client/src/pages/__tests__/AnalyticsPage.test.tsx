@@ -134,7 +134,7 @@ describe('AnalyticsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '7 days' }));
 
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith('/api/analytics?range=7d');
+      expect(fetchMock).toHaveBeenCalledWith('/api/analytics?range=7d&source=real');
       expect(screen.getByText('66.7%')).toBeInTheDocument();
       expect(screen.getByText('NDR detected')).toBeInTheDocument();
     });

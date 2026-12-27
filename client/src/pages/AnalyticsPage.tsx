@@ -41,9 +41,12 @@ import {
 import { useToast } from '@/components/ui/toast';
 
 type RangeKey = '24h' | '7d' | '30d' | 'all';
+type DataSource = 'real' | 'demo';
 
 interface AnalyticsResponse {
   range: string;
+  source?: DataSource;
+  demoLoaded?: boolean;
   total: number;
   kpis: {
     totalNdrs: number;
@@ -138,17 +141,21 @@ export function AnalyticsPage() {
   const navigate = useNavigate();
   const { toast } = useToast();
   const [range, setRange] = useState<RangeKey>('all');
+  const [source, setSource] = useState<DataSource>('real');
+  const [confirmReset, setConfirmReset] = useState(false);
   const [data, setData] = useState<AnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(new Date().toLocaleTimeString());
 
-  const load = useCallback(async (selectedRange: RangeKey) => {
+  const load = useCallback(async (selectedRange: RangeKey, selectedSource: DataSource) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/analytics?range=${encodeURIComponent(selectedRange)}`);
+      const res = await fetch(
+        `/api/analytics?range=${encodeURIComponent(selectedRange)}&source=${selectedSource}`,
+      );
       if (!res.ok) {
         setError('Failed to load analytics data from server.');
         return;
@@ -164,8 +171,46 @@ export function AnalyticsPage() {
   }, []);
 
   useEffect(() => {
-    void load(range);
-  }, [load, range]);
+    void load(range, source);
+  }, [load, range, source]);
+
+  async function handleLoadDemo() {
+    setActionBusy(true);
+    try {
+      const res = await fetch('/api/demo/load', { method: 'POST' });
+      const json = (await res.json()) as { count?: number; alreadyLoaded?: boolean };
+      if (res.ok) {
+        setSource('demo');
+        toast({
+          title: json.alreadyLoaded ? 'Demo Data Already Loaded' : 'Demo Data Loaded',
+          description: `Showing ${json.count ?? 72} sample NDR records (isolated from real TMS data).`,
+          variant: 'success',
+        });
+        await load(range, 'demo');
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleResetDemo() {
+    setActionBusy(true);
+    try {
+      const res = await fetch('/api/demo/reset', { method: 'POST' });
+      if (res.ok) {
+        setConfirmReset(false);
+        setSource('real');
+        toast({
+          title: 'Demo Data Reset',
+          description: 'Sample records removed. Real TMS records were not touched.',
+          variant: 'info',
+        });
+        await load(range, 'real');
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  }
 
   async function handleSyncNdrs() {
     setActionBusy(true);
@@ -185,7 +230,7 @@ export function AnalyticsPage() {
         description: `Synced ${json.synced ?? 0} open NDRs from Dellivery TMS.`,
         variant: 'success',
       });
-      await load(range);
+      await load(range, source);
     } catch {
       toast({ title: 'Sync Error', description: 'Could not reach server', variant: 'error' });
     } finally {
@@ -287,14 +332,43 @@ export function AnalyticsPage() {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-graphite pb-4">
         <div className="flex flex-col gap-1">
-          <h2 className="text-paper text-lg font-medium">Recovery Analytics</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-paper text-lg font-medium">Recovery Analytics</h2>
+            {source === 'demo' ? (
+              <Badge className="bg-iris-violet text-paper border border-iris-violet rounded-sm">
+                DEMO DATA
+              </Badge>
+            ) : null}
+          </div>
           <p className="text-xs text-fog">
-            Metrics derived from persisted shipments, conversations, messages, and timeline events ·
+            Metrics derived from {source === 'demo' ? 'isolated demo dataset' : 'persisted real TMS shipments & conversations'} ·
             Last refresh {lastUpdated}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Source Toggle */}
+          <div className="flex items-center border border-graphite rounded-md overflow-hidden bg-carbon">
+            <button
+              type="button"
+              onClick={() => setSource('real')}
+              className={`px-3 py-1.5 text-xs ${
+                source === 'real' ? 'bg-obsidian text-paper' : 'text-fog hover:text-mist'
+              }`}
+            >
+              Real Data
+            </button>
+            <button
+              type="button"
+              onClick={() => setSource('demo')}
+              className={`px-3 py-1.5 text-xs ${
+                source === 'demo' ? 'bg-obsidian text-paper' : 'text-fog hover:text-mist'
+              }`}
+            >
+              Demo Data
+            </button>
+          </div>
+
           <div className="flex items-center border border-graphite rounded-md overflow-hidden bg-carbon">
             {RANGE_OPTIONS.map((opt) => (
               <button
@@ -309,10 +383,54 @@ export function AnalyticsPage() {
               </button>
             ))}
           </div>
+
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void load(range)}
+            disabled={actionBusy}
+            onClick={handleLoadDemo}
+            className="border-graphite text-mist"
+          >
+            Load Demo Data
+          </Button>
+
+          {data?.demoLoaded || source === 'demo' ? (
+            confirmReset ? (
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  disabled={actionBusy}
+                  onClick={handleResetDemo}
+                  className="bg-coral-red text-paper hover:bg-coral-red/90 text-xs h-8"
+                >
+                  Confirm Reset
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setConfirmReset(false)}
+                  className="text-fog text-xs h-8"
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={actionBusy}
+                onClick={() => setConfirmReset(true)}
+                className="border-coral-red/50 text-coral-red"
+              >
+                Reset Demo Data
+              </Button>
+            )
+          ) : null}
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void load(range, source)}
             className="border-graphite text-mist"
           >
             <RefreshCw className="size-3.5 mr-1.5" />
@@ -337,7 +455,7 @@ export function AnalyticsPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void load(range)}
+              onClick={() => void load(range, source)}
               className="border-graphite text-mist"
             >
               Retry

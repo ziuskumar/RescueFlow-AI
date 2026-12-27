@@ -6,6 +6,7 @@ import { getTimeline, recordTimelineEvent } from '../lib/writeback';
 import { tms, NdrEvent } from '../lib/tms-client';
 import { store } from '../lib/store';
 import { requireAuth, requireRole, AuthenticatedRequest } from '../lib/auth';
+import { getDemoRecords, isDemoLoaded, loadDemoDataset, resetDemoDataset } from '../lib/demo-seeder';
 
 export interface OpsConversation {
   id: string;
@@ -196,7 +197,45 @@ opsRouter.post('/chat/conversations', async (req: Request, res: Response) => {
 
 // --- Conversations & Messages ---
 
-opsRouter.get('/conversations', (_req: Request, res: Response) => {
+opsRouter.get('/demo/status', (_req: Request, res: Response) => {
+  res.json({ active: isDemoLoaded(), count: getDemoRecords().length });
+});
+
+opsRouter.post('/demo/load', async (_req: Request, res: Response) => {
+  const result = await loadDemoDataset();
+  res.json({ loaded: true, ...result });
+});
+
+opsRouter.post('/demo/reset', async (_req: Request, res: Response) => {
+  const result = await resetDemoDataset();
+  res.json({ reset: true, ...result });
+});
+
+opsRouter.get('/conversations', (req: Request, res: Response) => {
+  if (String(req.query.source ?? 'real') === 'demo') {
+    const demoList = getDemoRecords().map((d) => {
+      const lastMsg = d.messages[d.messages.length - 1];
+      return {
+        id: `demo-conv-${d.awb}`,
+        awb: d.awb,
+        reason: d.reason,
+        language: d.language,
+        status: d.outcome === 'rescued' || d.outcome === 'rto_confirmed' ? 'done' : d.outcome,
+        state: d.outcome === 'rescued' ? 'DONE' : 'COLLECTING',
+        humanTakeover: d.outcome === 'escalated',
+        assignedTo: null,
+        awaitingResponse: d.outcome === 'awaiting_response',
+        lastMessage: lastMsg?.text ?? '',
+        createdAt: new Date(d.createdAtMs).toISOString(),
+        updatedAt: lastMsg?.timestamp ?? new Date(d.createdAtMs).toISOString(),
+        resolvedAt: d.resolvedAtMs ? new Date(d.resolvedAtMs).toISOString() : null,
+        source: 'demo',
+      };
+    });
+    res.json({ conversations: demoList });
+    return;
+  }
+
   const list = Array.from(opsConversations.values()).map((c) => {
     const msgs = [...c.agent.getMessages(), ...(c.operatorMessages ?? [])];
     const lastMsg = msgs[msgs.length - 1];
@@ -222,7 +261,41 @@ opsRouter.get('/conversations', (_req: Request, res: Response) => {
 });
 
 opsRouter.get('/conversations/:id', (req: Request, res: Response) => {
-  const convo = opsConversations.get(String(req.params.id));
+  const reqId = String(req.params.id);
+  if (reqId.startsWith('demo-conv-')) {
+    const awb = reqId.slice('demo-conv-'.length);
+    const d = getDemoRecords().find((r) => r.awb === awb);
+    if (!d) {
+      res.status(404).json({ error: 'Demo conversation not found' });
+      return;
+    }
+    res.json({
+      id: reqId,
+      awb: d.awb,
+      reason: d.reason,
+      language: d.language,
+      status: d.outcome === 'rescued' || d.outcome === 'rto_confirmed' ? 'done' : d.outcome,
+      state: d.outcome === 'rescued' ? 'DONE' : 'COLLECTING',
+      humanTakeover: d.outcome === 'escalated',
+      assignedTo: null,
+      internalNotes: [],
+      slots: {},
+      messages: d.messages,
+      timeline: d.timeline,
+      decisionTrace: [],
+      shipment: {
+        awb: d.awb,
+        paymentMode: d.paymentMode,
+        city: d.city,
+        pincode: d.pincode,
+        status: d.outcome,
+      },
+      source: 'demo',
+    });
+    return;
+  }
+
+  const convo = opsConversations.get(reqId);
   if (!convo) {
     res.status(404).json({ error: 'Conversation not found' });
     return;
@@ -643,6 +716,7 @@ function normalizeReasonLabel(raw: string): string {
 
 opsRouter.get('/analytics', async (req: Request, res: Response) => {
   const range = String(req.query.range ?? 'all');
+  const source = String(req.query.source ?? 'real') === 'demo' ? 'demo' : 'real';
   const cutoff = getRangeCutoffMs(range);
 
   // Merge persisted DB records (when Postgres/Neon is connected) with live in-memory records
@@ -663,6 +737,33 @@ opsRouter.get('/analytics', async (req: Request, res: Response) => {
 
   const byAwb = new Map<string, UnifiedAwbRecord>();
 
+  if (source === 'demo') {
+    for (const d of getDemoRecords()) {
+      const hasCustomerMsg = d.messages.some((m) => m.role === 'customer');
+      const isResolved = d.outcome === 'rescued' || d.outcome === 'rto_confirmed';
+      byAwb.set(d.awb, {
+        awb: d.awb,
+        reason: d.reason,
+        language: d.language,
+        status:
+          d.outcome === 'rescued' || d.outcome === 'rto_confirmed'
+            ? 'done'
+            : d.outcome === 'escalated'
+              ? 'human_takeover'
+              : d.outcome === 'opted_out'
+                ? 'opted_out'
+                : 'active',
+        humanTakeover: d.outcome === 'escalated',
+        contacted: d.messages.length > 0,
+        responded: hasCustomerMsg,
+        confirmed: isResolved,
+        tmsVerified: isResolved,
+        isRto: d.outcome === 'rto_confirmed',
+        createdAtMs: d.createdAtMs,
+        resolvedAtMs: d.resolvedAtMs,
+      });
+    }
+  } else {
   // 1. Seed from persisted shipments in store / Neon DB
   if (store.isPostgresConnected()) {
     try {
@@ -792,6 +893,7 @@ opsRouter.get('/analytics', async (req: Request, res: Response) => {
       createdAtMs: c.createdAt,
       resolvedAtMs: c.resolvedAt ?? null,
     });
+  }
   }
 
   const uniqueConvos = Array.from(byAwb.values()).filter((r) =>
@@ -923,6 +1025,8 @@ opsRouter.get('/analytics', async (req: Request, res: Response) => {
 
   res.json({
     range,
+    source,
+    demoLoaded: isDemoLoaded(),
     total: totalUnique,
     kpis: {
       totalNdrs: totalUnique,
