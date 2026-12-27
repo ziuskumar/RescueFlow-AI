@@ -1,10 +1,25 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Clock,
+  MessageSquare,
+  Package,
+  RefreshCw,
+  ShieldAlert,
+  TrendingUp,
+  Truck,
+} from 'lucide-react';
 import {
   Bar,
   BarChart,
   Cell,
   Legend,
+  Line,
+  LineChart,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -12,7 +27,6 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { BarChart3, RefreshCw } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -24,6 +38,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { useToast } from '@/components/ui/toast';
 
 type RangeKey = '24h' | '7d' | '30d' | 'all';
 
@@ -42,10 +57,12 @@ interface AnalyticsResponse {
     responseRate: number;
     interventionRate: number;
   };
-  timeSeries: Array<{ date: string; received: number; rescued: number; unsuccessful: number }>;
+  timeSeries: Array<{ date: string; totalNdrs: number; rescued: number; failedOrRto: number }>;
   outcomes: Array<{ name: string; value: number }>;
   reasons: Array<{ name: string; value: number; pct: number }>;
   languages: Array<{ name: string; value: number }>;
+  funnel: Array<{ stage: string; count: number; conversionPct: number }>;
+  recoveryTimeBuckets: Array<{ bucket: string; count: number }>;
   auditLogs: Array<{
     id: string;
     actor: string;
@@ -57,12 +74,12 @@ interface AnalyticsResponse {
 }
 
 const OUTCOME_COLORS: Record<string, string> = {
-  rescued: '#27a644',
-  active: '#e4f222',
-  awaiting_response: '#8a8f98',
-  escalated: '#eb5757',
-  opted_out: '#6366f1',
-  rto_confirmed: '#d0d6e0',
+  Rescued: '#27a644',
+  Active: '#e4f222',
+  'Awaiting response': '#8a8f98',
+  Escalated: '#eb5757',
+  'RTO confirmed': '#d0d6e0',
+  'Opted out': '#6366f1',
 };
 
 const RANGE_OPTIONS: Array<{ key: RangeKey; label: string }> = [
@@ -72,21 +89,75 @@ const RANGE_OPTIONS: Array<{ key: RangeKey; label: string }> = [
   { key: 'all', label: 'All time' },
 ];
 
+const TOOLTIP_STYLE = {
+  backgroundColor: '#0f1011',
+  borderColor: '#23252a',
+  color: '#d0d6e0',
+  fontSize: '12px',
+};
+
+function ChartEmptyState({
+  message,
+  onSync,
+  onStartTest,
+  busy,
+}: {
+  message: string;
+  onSync: () => void;
+  onStartTest: () => void;
+  busy: boolean;
+}) {
+  return (
+    <div className="h-60 flex flex-col items-center justify-center text-center px-4 gap-3">
+      <BarChart3 className="size-6 text-ash" />
+      <p className="text-xs text-fog max-w-xs">{message}</p>
+      <div className="flex items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={onSync}
+          className="border-graphite text-mist text-xs h-7"
+        >
+          Sync NDRs
+        </Button>
+        <Button
+          size="sm"
+          disabled={busy}
+          onClick={onStartTest}
+          className="bg-acid-lime text-void hover:bg-acid-lime/90 text-xs h-7"
+        >
+          Start Test Recovery
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function AnalyticsPage() {
+  const navigate = useNavigate();
+  const { toast } = useToast();
   const [range, setRange] = useState<RangeKey>('all');
   const [data, setData] = useState<AnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(new Date().toLocaleTimeString());
 
   const load = useCallback(async (selectedRange: RangeKey) => {
     setLoading(true);
+    setError(null);
     try {
       const res = await fetch(`/api/analytics?range=${encodeURIComponent(selectedRange)}`);
-      if (res.ok) {
-        const json = (await res.json()) as AnalyticsResponse;
-        setData(json);
-        setLastUpdated(new Date().toLocaleTimeString());
+      if (!res.ok) {
+        setError('Failed to load analytics data from server.');
+        return;
       }
+      const json = (await res.json()) as AnalyticsResponse;
+      setData(json);
+      setLastUpdated(new Date().toLocaleTimeString());
+    } catch {
+      setError('Network error loading analytics.');
     } finally {
       setLoading(false);
     }
@@ -96,16 +167,130 @@ export function AnalyticsPage() {
     void load(range);
   }, [load, range]);
 
+  async function handleSyncNdrs() {
+    setActionBusy(true);
+    try {
+      const res = await fetch('/api/shipments/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ page: 1, per_page: 20 }),
+      });
+      const json = (await res.json()) as { synced?: number; error?: string };
+      if (!res.ok) {
+        toast({ title: 'TMS Sync Failed', description: json.error, variant: 'error' });
+        return;
+      }
+      toast({
+        title: 'NDRs Synchronized',
+        description: `Synced ${json.synced ?? 0} open NDRs from Dellivery TMS.`,
+        variant: 'success',
+      });
+      await load(range);
+    } catch {
+      toast({ title: 'Sync Error', description: 'Could not reach server', variant: 'error' });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleStartTestRecovery() {
+    setActionBusy(true);
+    try {
+      const res = await fetch('/api/chat/test-ndr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reason_code: 'unreachable',
+          language: 'hinglish',
+          customer_name: 'Test Customer',
+        }),
+      });
+      const json = (await res.json()) as { conversation_id?: string; awb?: string; error?: string };
+      if (!res.ok || !json.conversation_id) {
+        toast({
+          title: 'Test NDR Failed',
+          description: json.error ?? 'Failed to create sandbox NDR',
+          variant: 'error',
+        });
+        return;
+      }
+      toast({
+        title: 'Test Recovery Started',
+        description: `Created sandbox NDR ${json.awb ?? ''}`,
+        variant: 'success',
+      });
+      navigate(`/app/conversations/${json.conversation_id}`);
+    } catch {
+      toast({ title: 'Network Error', description: 'Could not start test recovery', variant: 'error' });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
   const total = data?.total ?? 0;
+  const nonZeroOutcomes = (data?.outcomes ?? []).filter((o) => o.value > 0);
+  const nonZeroTimeBuckets = (data?.recoveryTimeBuckets ?? []).some((b) => b.count > 0);
+
+  const kpiCards = [
+    {
+      label: 'Total NDRs',
+      value: data?.kpis.totalNdrs ?? 0,
+      hint: 'Unique NDR shipments',
+      icon: Package,
+    },
+    {
+      label: 'Rescued Deliveries',
+      value: data?.kpis.rescued ?? 0,
+      hint: 'Confirmed TMS write-backs',
+      icon: CheckCircle2,
+    },
+    {
+      label: 'Recovery Rate',
+      value: `${data?.kpis.recoveryRate ?? 0}%`,
+      hint: 'Rescued / Total unique NDRs',
+      icon: TrendingUp,
+    },
+    {
+      label: 'Active Recoveries',
+      value: data?.kpis.active ?? 0,
+      hint: 'In-progress conversations',
+      icon: Activity,
+    },
+    {
+      label: 'Awaiting Response',
+      value: data?.kpis.awaitingResponse ?? 0,
+      hint: 'Contacted, pending reply',
+      icon: MessageSquare,
+    },
+    {
+      label: 'Escalated Cases',
+      value: data?.kpis.escalated ?? 0,
+      hint: 'Human operator takeover',
+      icon: AlertTriangle,
+    },
+    {
+      label: 'RTO Confirmed',
+      value: data?.kpis.rtoConfirmed ?? 0,
+      hint: 'Customer-confirmed returns',
+      icon: ShieldAlert,
+    },
+    {
+      label: 'Average Recovery Time',
+      value: `${data?.kpis.avgRecoveryTimeMin ?? 0} min`,
+      hint: 'Valid resolved timestamps',
+      icon: Clock,
+    },
+  ];
 
   return (
     <div className="flex flex-col gap-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-graphite pb-4">
-        <div>
+        <div className="flex flex-col gap-1">
           <h2 className="text-paper text-lg font-medium">Recovery Analytics</h2>
           <p className="text-xs text-fog">
-            Unique shipment aggregations · Formula: Rescued unique NDRs / Total unique NDRs × 100 · Updated {lastUpdated}
+            Metrics derived from persisted shipments, conversations, messages, and timeline events ·
+            Last refresh {lastUpdated}
           </p>
         </div>
 
@@ -117,9 +302,7 @@ export function AnalyticsPage() {
                 type="button"
                 onClick={() => setRange(opt.key)}
                 className={`px-3 py-1.5 text-xs ${
-                  range === opt.key
-                    ? 'bg-obsidian text-paper'
-                    : 'text-fog hover:text-mist'
+                  range === opt.key ? 'bg-obsidian text-paper' : 'text-fog hover:text-mist'
                 }`}
               >
                 {opt.label}
@@ -135,184 +318,312 @@ export function AnalyticsPage() {
             <RefreshCw className="size-3.5 mr-1.5" />
             Refresh
           </Button>
+          <Button
+            size="sm"
+            disabled={actionBusy}
+            onClick={handleSyncNdrs}
+            className="bg-acid-lime text-void hover:bg-acid-lime/90 rounded-md"
+          >
+            <Truck className="size-3.5 mr-1.5" />
+            Sync NDRs
+          </Button>
         </div>
       </div>
 
-      {/* Small sample size notice */}
-      {total > 0 && total <= 2 ? (
-        <div className="border border-graphite bg-carbon rounded-md px-4 py-2.5 text-xs text-fog flex items-center justify-between">
-          <span>
-            Sample size is small ({total} unique shipment{total === 1 ? '' : 's'} in range). Metrics reflect exact recorded activity.
-          </span>
-          <Link to="/chat" className="text-acid-lime hover:underline">
-            Run another test NDR →
-          </Link>
-        </div>
-      ) : null}
-
-      {/* KPI Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {[
-          { label: 'Total NDRs', value: data?.kpis.totalNdrs ?? 0 },
-          { label: 'Rescued', value: data?.kpis.rescued ?? 0 },
-          { label: 'Recovery Rate', value: `${data?.kpis.recoveryRate ?? 0}%` },
-          { label: 'Active Recoveries', value: data?.kpis.active ?? 0 },
-          { label: 'Awaiting Response', value: data?.kpis.awaitingResponse ?? 0 },
-          { label: 'Escalated', value: data?.kpis.escalated ?? 0 },
-          { label: 'RTO Confirmed', value: data?.kpis.rtoConfirmed ?? 0 },
-          { label: 'Avg Recovery Time', value: `${data?.kpis.avgRecoveryTimeMin ?? 0} min` },
-        ].map((item) => (
-          <Card key={item.label} className="bg-carbon border border-graphite rounded-lg p-4 shadow-none ring-0">
-            <CardContent className="p-0 flex flex-col gap-1">
-              <span className="text-xs text-fog uppercase tracking-wide">{item.label}</span>
-              <span className="font-mono text-xl text-paper">
-                {loading ? '—' : item.value}
-              </span>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-
-      {total === 0 ? (
-        <Card className="bg-carbon border border-graphite rounded-lg p-12 shadow-none ring-0">
-          <CardContent className="p-0 text-center flex flex-col items-center gap-3 max-w-md mx-auto">
-            <BarChart3 className="size-8 text-ash" />
-            <h3 className="text-sm font-medium text-paper">No recovery data in this reporting period</h3>
-            <p className="text-xs text-fog">
-              Charts are populated only from real persisted NDR conversations. Sync NDRs or run a test recovery in Customer Chat.
-            </p>
-            <div className="flex items-center gap-3 pt-2">
-              <Link to="/app/shipments">
-                <Button variant="outline" size="sm" className="border-graphite text-mist">
-                  Sync NDRs
-                </Button>
-              </Link>
-              <Link to="/chat">
-                <Button size="sm" className="bg-acid-lime text-void rounded-md">
-                  Start Test Recovery
-                </Button>
-              </Link>
-            </div>
+      {error ? (
+        <Card className="bg-carbon border border-coral-red rounded-lg p-4 shadow-none ring-0">
+          <CardContent className="p-0 flex items-center justify-between gap-4 text-xs">
+            <span className="text-coral-red">{error}</span>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void load(range)}
+              className="border-graphite text-mist"
+            >
+              Retry
+            </Button>
           </CardContent>
         </Card>
-      ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* Time Series */}
-          <Card className="bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
-            <CardContent className="p-0 flex flex-col gap-4">
-              <h3 className="text-xs text-fog uppercase tracking-wide">Recovery Performance (IST)</h3>
-              <div className="h-64 w-full">
+      ) : null}
+
+      {/* 8 KPI Cards */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        {kpiCards.map((item) => {
+          const Icon = item.icon;
+          return (
+            <Card
+              key={item.label}
+              className="bg-carbon border border-graphite rounded-lg p-4 shadow-none ring-0"
+            >
+              <CardContent className="p-0 flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-fog uppercase tracking-wide">{item.label}</span>
+                  <Icon className="size-3.5 text-ash" />
+                </div>
+                {loading ? (
+                  <div className="h-7 w-16 bg-obsidian rounded-sm" />
+                ) : (
+                  <span className="font-mono text-2xl text-paper">{item.value}</span>
+                )}
+                <span className="text-[11px] text-ash">{item.hint}</span>
+              </CardContent>
+            </Card>
+          );
+        })}
+      </div>
+
+      {/* Charts Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Chart A: Recovery Performance Over Time (Prominent 8 cols) */}
+        <Card className="lg:col-span-8 bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
+          <CardContent className="p-0 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs text-fog uppercase tracking-wide">
+                Recovery Performance Over Time (IST)
+              </h3>
+              <span className="text-[11px] text-ash">Unique shipments per day</span>
+            </div>
+            {loading ? (
+              <div className="h-60 bg-obsidian rounded-md" />
+            ) : (data?.timeSeries.length ?? 0) === 0 ? (
+              <ChartEmptyState
+                message="Time-series trends will appear after syncing NDRs or running a test recovery."
+                onSync={handleSyncNdrs}
+                onStartTest={handleStartTestRecovery}
+                busy={actionBusy}
+              />
+            ) : (
+              <div className="h-60 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data?.timeSeries ?? []}>
+                  <LineChart data={data?.timeSeries ?? []}>
                     <XAxis dataKey="date" stroke="#8a8f98" fontSize={11} />
                     <YAxis stroke="#8a8f98" fontSize={11} allowDecimals={false} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0f1011',
-                        borderColor: '#23252a',
-                        color: '#d0d6e0',
-                      }}
-                    />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
                     <Legend />
-                    <Bar dataKey="received" name="NDRs Received" fill="#d0d6e0" radius={[3, 3, 0, 0]} />
-                    <Bar dataKey="rescued" name="Rescued" fill="#27a644" radius={[3, 3, 0, 0]} />
-                    <Bar dataKey="unsuccessful" name="Unsuccessful" fill="#eb5757" radius={[3, 3, 0, 0]} />
-                  </BarChart>
+                    <Line
+                      type="monotone"
+                      dataKey="totalNdrs"
+                      name="Total NDRs"
+                      stroke="#d0d6e0"
+                      strokeWidth={2}
+                      dot={{ r: 3 }}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="rescued"
+                      name="Rescued"
+                      stroke="#27a644"
+                      strokeWidth={2}
+                      dot={{ r: 3 }}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="failedOrRto"
+                      name="Failed / RTO"
+                      stroke="#eb5757"
+                      strokeWidth={2}
+                      dot={{ r: 3 }}
+                    />
+                  </LineChart>
                 </ResponsiveContainer>
               </div>
-            </CardContent>
-          </Card>
+            )}
+          </CardContent>
+        </Card>
 
-          {/* Outcome Distribution Donut */}
-          <Card className="bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
-            <CardContent className="p-0 flex flex-col gap-4">
-              <h3 className="text-xs text-fog uppercase tracking-wide">Outcome Distribution</h3>
-              <div className="h-64 w-full">
+        {/* Chart B: Recovery Outcomes Donut (4 cols) */}
+        <Card className="lg:col-span-4 bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
+          <CardContent className="p-0 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs text-fog uppercase tracking-wide">Recovery Outcomes</h3>
+              <span className="text-[11px] text-ash">Click to inspect</span>
+            </div>
+            {loading ? (
+              <div className="h-60 bg-obsidian rounded-md" />
+            ) : nonZeroOutcomes.length === 0 ? (
+              <ChartEmptyState
+                message="Outcome distribution populates once NDR shipments are synced."
+                onSync={handleSyncNdrs}
+                onStartTest={handleStartTestRecovery}
+                busy={actionBusy}
+              />
+            ) : (
+              <div className="h-60 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
                     <Pie
-                      data={(data?.outcomes ?? []).filter((o) => o.value > 0)}
+                      data={nonZeroOutcomes}
                       dataKey="value"
                       nameKey="name"
-                      innerRadius={55}
-                      outerRadius={85}
+                      innerRadius={48}
+                      outerRadius={76}
                       paddingAngle={2}
+                      onClick={() => navigate('/app/conversations')}
+                      className="cursor-pointer"
                     >
-                      {(data?.outcomes ?? [])
-                        .filter((o) => o.value > 0)
-                        .map((entry) => (
-                          <Cell
-                            key={entry.name}
-                            fill={OUTCOME_COLORS[entry.name] ?? '#8a8f98'}
-                          />
-                        ))}
+                      {nonZeroOutcomes.map((entry) => (
+                        <Cell
+                          key={entry.name}
+                          fill={OUTCOME_COLORS[entry.name] ?? '#8a8f98'}
+                        />
+                      ))}
                     </Pie>
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0f1011',
-                        borderColor: '#23252a',
-                        color: '#d0d6e0',
-                      }}
-                    />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
                     <Legend />
                   </PieChart>
                 </ResponsiveContainer>
               </div>
-            </CardContent>
-          </Card>
+            )}
+          </CardContent>
+        </Card>
 
-          {/* NDR Reason Analysis */}
-          <Card className="bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
-            <CardContent className="p-0 flex flex-col gap-4">
-              <h3 className="text-xs text-fog uppercase tracking-wide">NDR Reason Breakdown</h3>
-              <div className="h-56 w-full">
+        {/* Chart C: NDR Reason Breakdown (6 cols) */}
+        <Card className="lg:col-span-6 bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
+          <CardContent className="p-0 flex flex-col gap-4">
+            <h3 className="text-xs text-fog uppercase tracking-wide">NDR Reason Breakdown</h3>
+            {loading ? (
+              <div className="h-60 bg-obsidian rounded-md" />
+            ) : total === 0 ? (
+              <ChartEmptyState
+                message="Failure reason counts appear once NDRs are present."
+                onSync={handleSyncNdrs}
+                onStartTest={handleStartTestRecovery}
+                busy={actionBusy}
+              />
+            ) : (
+              <div className="h-60 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={data?.reasons ?? []} layout="vertical">
                     <XAxis type="number" stroke="#8a8f98" fontSize={11} allowDecimals={false} />
-                    <YAxis type="category" dataKey="name" stroke="#8a8f98" fontSize={11} width={110} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0f1011',
-                        borderColor: '#23252a',
-                        color: '#d0d6e0',
-                      }}
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      stroke="#8a8f98"
+                      fontSize={11}
+                      width={135}
                     />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
                     <Bar dataKey="value" name="Shipments" fill="#e4f222" radius={[0, 4, 4, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
-            </CardContent>
-          </Card>
+            )}
+          </CardContent>
+        </Card>
 
-          {/* Language Distribution & Operational Performance */}
-          <Card className="bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
-            <CardContent className="p-0 flex flex-col gap-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs text-fog uppercase tracking-wide">Language Distribution</h3>
-                <span className="text-xs text-ash">
-                  Response rate: {data?.kpis.responseRate ?? 0}% · Intervention: {data?.kpis.interventionRate ?? 0}%
-                </span>
-              </div>
-              <div className="h-56 w-full">
+        {/* Chart D: Customer Language Distribution (6 cols) */}
+        <Card className="lg:col-span-6 bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
+          <CardContent className="p-0 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs text-fog uppercase tracking-wide">
+                Customer Language Distribution
+              </h3>
+              <span className="text-[11px] text-ash">
+                Response: {data?.kpis.responseRate ?? 0}% · Escalation: {data?.kpis.interventionRate ?? 0}%
+              </span>
+            </div>
+            {loading ? (
+              <div className="h-60 bg-obsidian rounded-md" />
+            ) : total === 0 ? (
+              <ChartEmptyState
+                message="Language distribution appears after customer outreach."
+                onSync={handleSyncNdrs}
+                onStartTest={handleStartTestRecovery}
+                busy={actionBusy}
+              />
+            ) : (
+              <div className="h-60 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={data?.languages ?? []}>
-                    <XAxis dataKey="name" stroke="#8a8f98" fontSize={11} />
-                    <YAxis stroke="#8a8f98" fontSize={11} allowDecimals={false} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0f1011',
-                        borderColor: '#23252a',
-                        color: '#d0d6e0',
-                      }}
+                  <BarChart data={data?.languages ?? []} layout="vertical">
+                    <XAxis type="number" stroke="#8a8f98" fontSize={11} allowDecimals={false} />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      stroke="#8a8f98"
+                      fontSize={11}
+                      width={80}
                     />
-                    <Bar dataKey="value" name="Conversations" fill="#6366f1" radius={[4, 4, 0, 0]} />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
+                    <Bar dataKey="value" name="Shipments" fill="#6366f1" radius={[0, 4, 4, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
-            </CardContent>
-          </Card>
-        </div>
-      )}
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Chart E: Recovery Funnel (6 cols) */}
+        <Card className="lg:col-span-6 bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
+          <CardContent className="p-0 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs text-fog uppercase tracking-wide">Recovery Funnel</h3>
+              <span className="text-[11px] text-ash">Stage count / Total unique NDRs</span>
+            </div>
+            {loading ? (
+              <div className="h-60 bg-obsidian rounded-md" />
+            ) : total === 0 ? (
+              <ChartEmptyState
+                message="Funnel conversion stages populate as NDRs move from detection to TMS write-back."
+                onSync={handleSyncNdrs}
+                onStartTest={handleStartTestRecovery}
+                busy={actionBusy}
+              />
+            ) : (
+              <div className="h-60 flex flex-col justify-center gap-3">
+                {(data?.funnel ?? []).map((step) => (
+                  <div key={step.stage} className="flex flex-col gap-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-mist">{step.stage}</span>
+                      <span className="font-mono text-paper">
+                        {step.count} ({step.conversionPct}%)
+                      </span>
+                    </div>
+                    <div className="h-2 w-full bg-obsidian rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-pulse-green rounded-full"
+                        style={{ width: `${Math.max(2, step.conversionPct)}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Chart F: Recovery Time Distribution (6 cols) */}
+        <Card className="lg:col-span-6 bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
+          <CardContent className="p-0 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs text-fog uppercase tracking-wide">
+                Recovery Time Distribution
+              </h3>
+              <span className="text-[11px] text-ash">Resolved timestamp − Created timestamp</span>
+            </div>
+            {loading ? (
+              <div className="h-60 bg-obsidian rounded-md" />
+            ) : !nonZeroTimeBuckets ? (
+              <ChartEmptyState
+                message="Time buckets populate once at least one recovery reaches DONE."
+                onSync={handleSyncNdrs}
+                onStartTest={handleStartTestRecovery}
+                busy={actionBusy}
+              />
+            ) : (
+              <div className="h-60 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={data?.recoveryTimeBuckets ?? []}>
+                    <XAxis dataKey="bucket" stroke="#8a8f98" fontSize={11} />
+                    <YAxis stroke="#8a8f98" fontSize={11} allowDecimals={false} />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
+                    <Bar dataKey="count" name="Resolved Shipments" fill="#27a644" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
 
       {/* Audit Trail Table */}
       <Card className="bg-carbon border border-graphite rounded-lg p-5 shadow-none ring-0">
@@ -343,7 +654,9 @@ export function AnalyticsPage() {
                       {new Date(log.timestamp).toLocaleString()}
                     </TableCell>
                     <TableCell className="py-2 px-3 text-xs text-mist">{log.actor}</TableCell>
-                    <TableCell className="py-2 px-3 font-mono text-xs text-paper">{log.action}</TableCell>
+                    <TableCell className="py-2 px-3 font-mono text-xs text-paper">
+                      {log.action}
+                    </TableCell>
                     <TableCell className="py-2 px-3 font-mono text-xs text-ash">
                       {log.targetAwb ?? '—'}
                     </TableCell>

@@ -91,10 +91,10 @@ class Store {
     });
   }
 
-  async runQuery(query: string, params: unknown[] = []): Promise<boolean> {
+  async queryRows<T = Record<string, unknown>>(query: string, params: unknown[] = []): Promise<T[] | null> {
     if (this.pool) {
-      await this.pool.query(query, params);
-      return true;
+      const res = await this.pool.query(query, params);
+      return (res.rows ?? []) as T[];
     }
     if (this.neonHttpUrl && this.neonConnString) {
       const res = await fetch(this.neonHttpUrl, {
@@ -105,9 +105,16 @@ class Store {
         },
         body: JSON.stringify({ query, params }),
       });
-      return res.ok;
+      if (!res.ok) return null;
+      const json = (await res.json()) as { rows?: T[] };
+      return json.rows ?? [];
     }
-    return false;
+    return null;
+  }
+
+  async runQuery(query: string, params: unknown[] = []): Promise<boolean> {
+    const rows = await this.queryRows(query, params);
+    return rows !== null;
   }
 
   private async ensureSchemaAndSeed(): Promise<void> {

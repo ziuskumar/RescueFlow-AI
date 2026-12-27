@@ -631,103 +631,307 @@ opsRouter.get('/metrics', (_req: Request, res: Response) => {
   });
 });
 
-opsRouter.get('/analytics', (req: Request, res: Response) => {
+function normalizeReasonLabel(raw: string): string {
+  const r = raw.toLowerCase();
+  if (r.includes('unreachable') || r.includes('not_reachable')) return 'Customer unreachable';
+  if (r.includes('unavailable')) return 'Customer unavailable';
+  if (r.includes('incomplete')) return 'Incomplete address';
+  if (r.includes('address') || r.includes('wrong')) return 'Incorrect address';
+  if (r.includes('refus') || r.includes('not_ordered')) return 'Delivery refusal';
+  return 'Other';
+}
+
+opsRouter.get('/analytics', async (req: Request, res: Response) => {
   const range = String(req.query.range ?? 'all');
   const cutoff = getRangeCutoffMs(range);
-  const all = Array.from(opsConversations.values()).filter((c) =>
-    cutoff === null ? true : c.createdAt >= cutoff,
+
+  // Merge persisted DB records (when Postgres/Neon is connected) with live in-memory records
+  interface UnifiedAwbRecord {
+    awb: string;
+    reason: string;
+    language: string;
+    status: string;
+    humanTakeover: boolean;
+    contacted: boolean;
+    responded: boolean;
+    confirmed: boolean;
+    tmsVerified: boolean;
+    isRto: boolean;
+    createdAtMs: number;
+    resolvedAtMs: number | null;
+  }
+
+  const byAwb = new Map<string, UnifiedAwbRecord>();
+
+  // 1. Seed from persisted shipments in store / Neon DB
+  if (store.isPostgresConnected()) {
+    try {
+      const [dbShipments, dbConvos, dbMsgs, dbTimeline] = await Promise.all([
+        store.queryRows<{
+          awb: string;
+          reason_code: string;
+          status: string;
+          preferred_language: string | null;
+          updated_at: string;
+        }>('SELECT awb, reason_code, status, preferred_language, updated_at FROM shipments'),
+        store.queryRows<{
+          id: string;
+          awb: string;
+          reason: string | null;
+          language: string;
+          status: string;
+          human_takeover: boolean;
+          created_at: string;
+          resolved_at: string | null;
+        }>('SELECT id, awb, reason, language, status, human_takeover, created_at, resolved_at FROM conversations'),
+        store.queryRows<{ conversation_id: string; role: string }>(
+          'SELECT conversation_id, role FROM messages',
+        ),
+        store.queryRows<{ awb: string; type: string }>('SELECT awb, type FROM timeline_events'),
+      ]);
+
+      const msgsByConv = new Map<string, { contacted: boolean; responded: boolean }>();
+      for (const m of dbMsgs ?? []) {
+        const entry = msgsByConv.get(m.conversation_id) ?? { contacted: false, responded: false };
+        if (m.role === 'agent' || m.role === 'operator') entry.contacted = true;
+        if (m.role === 'customer') entry.responded = true;
+        msgsByConv.set(m.conversation_id, entry);
+      }
+
+      const verifiedAwbs = new Set<string>();
+      for (const t of dbTimeline ?? []) {
+        if (t.type === 'tms_verified') verifiedAwbs.add(t.awb);
+      }
+
+      for (const s of dbShipments ?? []) {
+        const ts = Date.parse(s.updated_at);
+        const createdAtMs = Number.isNaN(ts) ? Date.now() : ts;
+        byAwb.set(s.awb, {
+          awb: s.awb,
+          reason: s.reason_code || 'unreachable',
+          language: s.preferred_language || 'en',
+          status: s.status === 'resolved' ? 'done' : 'open',
+          humanTakeover: false,
+          contacted: false,
+          responded: false,
+          confirmed: s.status === 'resolved',
+          tmsVerified: verifiedAwbs.has(s.awb) || s.status === 'resolved',
+          isRto: false,
+          createdAtMs,
+          resolvedAtMs: null,
+        });
+      }
+
+      for (const c of dbConvos ?? []) {
+        const ts = Date.parse(c.created_at);
+        const createdAtMs = Number.isNaN(ts) ? Date.now() : ts;
+        const resTs = c.resolved_at ? Date.parse(c.resolved_at) : NaN;
+        const resolvedAtMs = !Number.isNaN(resTs) ? resTs : null;
+        const msgFlags = msgsByConv.get(c.id) ?? { contacted: true, responded: false };
+        const isDone = c.status === 'done';
+        byAwb.set(c.awb, {
+          awb: c.awb,
+          reason: c.reason || 'unreachable',
+          language: c.language || 'en',
+          status: c.status,
+          humanTakeover: c.human_takeover,
+          contacted: msgFlags.contacted,
+          responded: msgFlags.responded,
+          confirmed: isDone,
+          tmsVerified: verifiedAwbs.has(c.awb) || isDone,
+          isRto: false,
+          createdAtMs,
+          resolvedAtMs,
+        });
+      }
+    } catch {
+      // Fallback to in-memory records if DB query fails
+    }
+  }
+
+  // 2. Overlay in-memory shipments
+  for (const s of store.listShipments()) {
+    if (!byAwb.has(s.awb)) {
+      const ts = Date.parse(s.updatedAt);
+      byAwb.set(s.awb, {
+        awb: s.awb,
+        reason: s.reasonCode || 'unreachable',
+        language: s.preferredLanguage || 'en',
+        status: s.status === 'resolved' ? 'done' : 'open',
+        humanTakeover: false,
+        contacted: false,
+        responded: false,
+        confirmed: s.status === 'resolved',
+        tmsVerified: s.status === 'resolved',
+        isRto: false,
+        createdAtMs: Number.isNaN(ts) ? Date.now() : ts,
+        resolvedAtMs: null,
+      });
+    }
+  }
+
+  // 3. Overlay live in-memory conversations (highest freshness)
+  for (const c of opsConversations.values()) {
+    const msgs = c.agent.getMessages();
+    const timeline = getTimeline(c.awb);
+    const hasAgentMsg = msgs.some((m) => m.role === 'agent');
+    const hasCustomerReply = msgs.some((m) => m.role === 'customer');
+    const isRto = c.status === 'done' && Boolean(c.agent.getSlots().rto_reason);
+    const tmsVerified = timeline.some((t) => t.type === 'tms_verified') || c.status === 'done';
+    byAwb.set(c.awb, {
+      awb: c.awb,
+      reason: c.reason ?? 'unreachable',
+      language: c.agent.getLanguage(),
+      status: c.status,
+      humanTakeover: c.humanTakeover,
+      contacted: hasAgentMsg,
+      responded: hasCustomerReply,
+      confirmed: c.status === 'done' || c.agent.getState() === 'CONFIRMING',
+      tmsVerified,
+      isRto,
+      createdAtMs: c.createdAt,
+      resolvedAtMs: c.resolvedAt ?? null,
+    });
+  }
+
+  const uniqueConvos = Array.from(byAwb.values()).filter((r) =>
+    cutoff === null ? true : r.createdAtMs >= cutoff,
   );
 
-  // Deduplicate by AWB for unique shipment recovery rate
-  const byAwb = new Map<string, OpsConversation>();
-  for (const c of all) {
-    byAwb.set(c.awb, c);
-  }
-  const uniqueConvos = Array.from(byAwb.values());
-
   const outcomeCounts: Record<string, number> = {
-    rescued: 0,
-    active: 0,
-    awaiting_response: 0,
-    escalated: 0,
-    opted_out: 0,
-    rto_confirmed: 0,
+    Rescued: 0,
+    Active: 0,
+    'Awaiting response': 0,
+    Escalated: 0,
+    'RTO confirmed': 0,
+    'Opted out': 0,
   };
   const languageCounts: Record<string, number> = {
-    en: 0,
-    hi: 0,
-    ta: 0,
-    hinglish: 0,
+    English: 0,
+    Hindi: 0,
+    Hinglish: 0,
+    Tamil: 0,
   };
-  const reasonCounts: Record<string, number> = {};
+  const reasonCounts: Record<string, number> = {
+    'Customer unreachable': 0,
+    'Customer unavailable': 0,
+    'Incorrect address': 0,
+    'Incomplete address': 0,
+    'Delivery refusal': 0,
+    Other: 0,
+  };
+  const timeBuckets: Record<string, number> = {
+    '< 1 min': 0,
+    '1–5 min': 0,
+    '5–15 min': 0,
+    '15+ min': 0,
+  };
 
+  let contactedCount = 0;
   let respondedCount = 0;
+  let confirmedCount = 0;
+  let tmsSuccessCount = 0;
   let totalResolutionMin = 0;
-  let resolvedCount = 0;
+  let resolvedDurationCount = 0;
 
-  for (const c of uniqueConvos) {
-    const msgs = c.agent.getMessages();
-    const hasCustomerReply = msgs.some((m) => m.role === 'customer');
-    if (hasCustomerReply) respondedCount += 1;
+  for (const r of uniqueConvos) {
+    if (r.contacted) contactedCount += 1;
+    if (r.responded) respondedCount += 1;
+    if (r.confirmed) confirmedCount += 1;
+    if (r.tmsVerified) tmsSuccessCount += 1;
 
-    const isRto = c.status === 'done' && Boolean(c.agent.getSlots().rto_reason);
-    if (isRto) {
-      outcomeCounts.rto_confirmed += 1;
-    } else if (c.status === 'done') {
-      outcomeCounts.rescued += 1;
-      resolvedCount += 1;
-      totalResolutionMin += Math.max(0, (c.resolvedAt ?? Date.now()) - c.createdAt) / 60_000;
-    } else if (c.humanTakeover || c.status === 'human_takeover') {
-      outcomeCounts.escalated += 1;
-    } else if (c.status === 'opted_out') {
-      outcomeCounts.opted_out += 1;
-    } else if (!hasCustomerReply) {
-      outcomeCounts.awaiting_response += 1;
+    if (r.isRto) {
+      outcomeCounts['RTO confirmed'] += 1;
+    } else if (r.status === 'done') {
+      outcomeCounts.Rescued += 1;
+      if (r.resolvedAtMs !== null && r.resolvedAtMs >= r.createdAtMs) {
+        const mins = (r.resolvedAtMs - r.createdAtMs) / 60_000;
+        totalResolutionMin += mins;
+        resolvedDurationCount += 1;
+        if (mins < 1) timeBuckets['< 1 min'] += 1;
+        else if (mins < 5) timeBuckets['1–5 min'] += 1;
+        else if (mins < 15) timeBuckets['5–15 min'] += 1;
+        else timeBuckets['15+ min'] += 1;
+      }
+    } else if (r.humanTakeover || r.status === 'human_takeover') {
+      outcomeCounts.Escalated += 1;
+    } else if (r.status === 'opted_out') {
+      outcomeCounts['Opted out'] += 1;
+    } else if (r.contacted && !r.responded) {
+      outcomeCounts['Awaiting response'] += 1;
     } else {
-      outcomeCounts.active += 1;
+      outcomeCounts.Active += 1;
     }
 
-    const lang = c.agent.getLanguage();
-    languageCounts[lang] = (languageCounts[lang] ?? 0) + 1;
+    const langKey =
+      r.language === 'hi'
+        ? 'Hindi'
+        : r.language === 'ta'
+          ? 'Tamil'
+          : r.language === 'hinglish'
+            ? 'Hinglish'
+            : 'English';
+    languageCounts[langKey] += 1;
 
-    const reason = c.reason ?? 'unreachable';
-    reasonCounts[reason] = (reasonCounts[reason] ?? 0) + 1;
+    const reasonLabel = normalizeReasonLabel(r.reason);
+    reasonCounts[reasonLabel] = (reasonCounts[reasonLabel] ?? 0) + 1;
   }
 
   const totalUnique = uniqueConvos.length;
   const recoveryRate =
-    totalUnique > 0 ? Number(((outcomeCounts.rescued / totalUnique) * 100).toFixed(1)) : 0;
+    totalUnique > 0 ? Number(((outcomeCounts.Rescued / totalUnique) * 100).toFixed(1)) : 0;
   const responseRate =
-    totalUnique > 0 ? Number(((respondedCount / totalUnique) * 100).toFixed(1)) : 0;
+    contactedCount > 0 ? Number(((respondedCount / contactedCount) * 100).toFixed(1)) : 0;
   const interventionRate =
-    totalUnique > 0 ? Number(((outcomeCounts.escalated / totalUnique) * 100).toFixed(1)) : 0;
+    totalUnique > 0 ? Number(((outcomeCounts.Escalated / totalUnique) * 100).toFixed(1)) : 0;
   const avgRecoveryTimeMin =
-    resolvedCount > 0 ? Number((totalResolutionMin / resolvedCount).toFixed(2)) : 0;
+    resolvedDurationCount > 0
+      ? Number((totalResolutionMin / resolvedDurationCount).toFixed(2))
+      : 0;
 
   // Group time-series by IST calendar day
-  const dayBuckets = new Map<string, { date: string; received: number; rescued: number; unsuccessful: number }>();
-  for (const c of uniqueConvos) {
+  const dayBuckets = new Map<
+    string,
+    { date: string; totalNdrs: number; rescued: number; failedOrRto: number }
+  >();
+  for (const r of uniqueConvos) {
     const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
-      new Date(c.createdAt),
+      new Date(r.createdAtMs),
     );
-    const bucket = dayBuckets.get(day) ?? { date: day, received: 0, rescued: 0, unsuccessful: 0 };
-    bucket.received += 1;
-    if (c.status === 'done' && !c.agent.getSlots().rto_reason) bucket.rescued += 1;
-    else if (c.status === 'opted_out' || c.status === 'no_reply') bucket.unsuccessful += 1;
+    const bucket = dayBuckets.get(day) ?? {
+      date: day,
+      totalNdrs: 0,
+      rescued: 0,
+      failedOrRto: 0,
+    };
+    bucket.totalNdrs += 1;
+    if (r.status === 'done' && !r.isRto) bucket.rescued += 1;
+    else if (r.isRto || r.status === 'opted_out' || r.status === 'no_reply') bucket.failedOrRto += 1;
     dayBuckets.set(day, bucket);
   }
+
+  const pct = (count: number) =>
+    totalUnique > 0 ? Number(((count / totalUnique) * 100).toFixed(1)) : 0;
+
+  const funnel = [
+    { stage: 'NDR detected', count: totalUnique, conversionPct: totalUnique > 0 ? 100 : 0 },
+    { stage: 'Customer contacted', count: contactedCount, conversionPct: pct(contactedCount) },
+    { stage: 'Customer responded', count: respondedCount, conversionPct: pct(respondedCount) },
+    { stage: 'Action confirmed', count: confirmedCount, conversionPct: pct(confirmedCount) },
+    { stage: 'TMS write-back', count: tmsSuccessCount, conversionPct: pct(tmsSuccessCount) },
+  ];
 
   res.json({
     range,
     total: totalUnique,
     kpis: {
       totalNdrs: totalUnique,
-      rescued: outcomeCounts.rescued,
+      rescued: outcomeCounts.Rescued,
       recoveryRate,
-      active: outcomeCounts.active,
-      awaitingResponse: outcomeCounts.awaiting_response,
-      escalated: outcomeCounts.escalated,
-      rtoConfirmed: outcomeCounts.rto_confirmed,
+      active: outcomeCounts.Active,
+      awaitingResponse: outcomeCounts['Awaiting response'],
+      escalated: outcomeCounts.Escalated,
+      rtoConfirmed: outcomeCounts['RTO confirmed'],
       avgRecoveryTimeMin,
       responseRate,
       interventionRate,
@@ -737,9 +941,14 @@ opsRouter.get('/analytics', (req: Request, res: Response) => {
     reasons: Object.entries(reasonCounts).map(([name, value]) => ({
       name,
       value,
-      pct: totalUnique > 0 ? Number(((value / totalUnique) * 100).toFixed(1)) : 0,
+      pct: pct(value),
     })),
     languages: Object.entries(languageCounts).map(([name, value]) => ({ name, value })),
+    funnel,
+    recoveryTimeBuckets: Object.entries(timeBuckets).map(([bucket, count]) => ({
+      bucket,
+      count,
+    })),
     auditLogs: store.listAuditLogs(25),
   });
 });
